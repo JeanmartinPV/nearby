@@ -1100,4 +1100,93 @@ static FakeTimer *gTimer;
   XCTAssertTrue(_centralManager.connectPeripheralCalled);
 }
 
+
+#pragma mark - Data write timeout backstop
+
+// Waits past the 0.5 s deadline that -sendData:socket:completion: gives a write, so its timeout
+// block has run. The deadline uses -dispatch_after and cannot be faked.
+- (void)waitPastDataWriteDeadline {
+  XCTestExpectation *elapsed = [self expectationWithDescription:@"data write deadline elapsed"];
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   [elapsed fulfill];
+                 });
+  [self waitForExpectationsWithTimeout:kDefaultTimeout * 2 handler:nil];
+}
+
+// A write can be installed while the socket is already gone, because the caller runs on another
+// queue and does not observe the disconnection until later. The timeout block used to return
+// without completing that write, leaving it orphaned with no deadline left to catch it.
+- (void)testDataWriteTimeoutCompletesWriteInstalledAfterDisconnection {
+  [self simulateConnectedSocketWithPairingChar:NO];
+  GNSSocket *socket = _socket;
+
+  _peripheral.state = CBPeripheralStateDisconnected;
+  [_centralPeerManager bleDisconnectedWithError:nil];
+  [self drainMainQueue];
+  XCTAssertFalse(socket.isConnected);
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"write completion"];
+  __block NSError *writeError = nil;
+  [(id<GNSSocketOwner>)_centralPeerManager sendData:[@"data" dataUsingEncoding:NSUTF8StringEncoding]
+                                             socket:socket
+                                         completion:^(NSError *error) {
+                                           writeError = error;
+                                           [expectation fulfill];
+                                         }];
+
+  [self waitForExpectationsWithTimeout:kDefaultTimeout * 2 handler:nil];
+  XCTAssertEqual(writeError.code, GNSErrorNoConnection);
+}
+
+// Order 1 of the race: the disconnection purge runs first. The deadline that follows must find
+// nothing left to complete.
+- (void)testRemoteDisconnectBeforeDataWriteDeadlineCompletesExactlyOnce {
+  [self simulateConnectedSocketWithPairingChar:NO];
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"write completion"];
+  __block NSUInteger completionCount = 0;
+  __block NSError *writeError = nil;
+  [self startPendingDataWriteWithCompletion:^(NSError *error) {
+    completionCount++;
+    writeError = error;
+    [expectation fulfill];
+  }];
+
+  _peripheral.state = CBPeripheralStateDisconnected;
+  [_centralPeerManager bleDisconnectedWithError:nil];
+  [self waitForExpectationsWithTimeout:kDefaultTimeout handler:nil];
+  XCTAssertEqual(completionCount, (NSUInteger)1);
+  XCTAssertEqual(writeError.code, GNSErrorLostConnection);
+
+  [self waitPastDataWriteDeadline];
+  XCTAssertEqual(completionCount, (NSUInteger)1);
+  XCTAssertEqual(writeError.code, GNSErrorLostConnection);
+}
+
+// Order 2 of the race: the deadline runs first, while the socket is still connected, so the write
+// ends as a timeout. The disconnection that follows must not complete it again.
+- (void)testDataWriteDeadlineBeforeRemoteDisconnectCompletesExactlyOnce {
+  [self simulateConnectedSocketWithPairingChar:NO];
+
+  XCTestExpectation *expectation = [self expectationWithDescription:@"write completion"];
+  __block NSUInteger completionCount = 0;
+  __block NSError *writeError = nil;
+  [self startPendingDataWriteWithCompletion:^(NSError *error) {
+    completionCount++;
+    writeError = error;
+    [expectation fulfill];
+  }];
+
+  [self waitForExpectationsWithTimeout:kDefaultTimeout * 2 handler:nil];
+  XCTAssertEqual(completionCount, (NSUInteger)1);
+  XCTAssertEqual(writeError.code, GNSErrorConnectionTimedOut);
+
+  _peripheral.state = CBPeripheralStateDisconnected;
+  [_centralPeerManager bleDisconnectedWithError:nil];
+  [self drainMainQueue];
+  XCTAssertEqual(completionCount, (NSUInteger)1);
+  XCTAssertEqual(writeError.code, GNSErrorConnectionTimedOut);
+}
+
 @end
