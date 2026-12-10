@@ -29,4 +29,5 @@ typedef NS_ERROR_ENUM(GNCBLEErrorDomain, GNCBLEError){
     GNCBLEErrorAlreadyScanning,
     GNCBLEErrorL2CAPListeningOnQueueNil,
     GNCBLEErrorBlePerperipheralConnectionTimeout,
+    GNCBLEErrorGATTConnectionCancelled,
 };

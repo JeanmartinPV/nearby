@@ -217,6 +217,11 @@ std::unique_ptr<api::ble::BleMedium::ScanningSession> BleMedium::StartScanning(
     }
   }
 
+  // A new scan starts with no link left from reading the advertisements of the previous one.
+  // GattClient::Disconnect() does not release those links, and while one stays up, connecting
+  // again to that peripheral does not complete.
+  [medium_ cancelAllGATTConnections];
+
   // Clear the map of discovered peripherals only when we are starting a new scan. If we cleared the
   // map every time we stopped a scan, we would not be able to connect to peripherals that we
   // discovered in that scan session.
@@ -294,6 +299,11 @@ bool BleMedium::StartScanning(const Uuid &service_uuid, api::ble::TxPowerLevel t
     }
   }
 
+  // A new scan starts with no link left from reading the advertisements of the previous one.
+  // GattClient::Disconnect() does not release those links, and while one stays up, connecting
+  // again to that peripheral does not complete.
+  [medium_ cancelAllGATTConnections];
+
   // Clear the map of discovered peripherals only when we are starting a new scan. If we cleared the
   // map every time we stopped a scan, we would not be able to connect to peripherals that we
   // discovered in that scan session.
@@ -352,6 +362,11 @@ bool BleMedium::StartMultipleServicesScanning(const std::vector<Uuid> &service_u
       socketCentralManager_ = [[GNSCentralManager alloc] initWithSocketServiceUUID:serviceUUIDs[0]];
     }
   }
+
+  // A new scan starts with no link left from reading the advertisements of the previous one.
+  // GattClient::Disconnect() does not release those links, and while one stays up, connecting
+  // again to that peripheral does not complete.
+  [medium_ cancelAllGATTConnections];
 
   // Clear the map of discovered peripherals only when we are starting a new scan. If we cleared the
   // map every time we stopped a scan, we would not be able to connect to peripherals that we
@@ -510,6 +525,9 @@ std::unique_ptr<api::ble::GattClient> BleMedium::ConnectToGattServer(
   dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, kApiTimeoutInSeconds * NSEC_PER_SEC);
   if (dispatch_semaphore_wait(semaphore, timeout) != 0) {
     GNCLoggerError(@"Connecting to GATT server operation timed out.");
+    // Withdraw the connection request: left pending, it keeps CoreBluetooth trying to connect to a
+    // peripheral that nobody reads anymore. The completion handler runs later with an error.
+    [medium_ cancelGATTConnectionToPeripheral:peripheral];
     return nullptr;
   }
   if (!blockClient || blockError != nil) {
@@ -811,6 +829,12 @@ std::unique_ptr<api::ble::BleSocket> BleMedium::Connect(
     // Send the (empty) intro packet, which the BLE advertiser is expecting.
     socket->GetOutputStream().Write("");
   }
+
+  // Release the link that read this peripheral's advertisement. It is safe: the socket holds its
+  // own link through `socketCentralManager_`, a different central manager, so only the read link
+  // is released, and the physical link drops when the socket closes. Left up, the read link makes
+  // the next connection to a new advertisement from this peripheral never complete.
+  [medium_ cancelGATTConnectionToPeripheral:peripheral];
   return std::move(socket);
 }
 

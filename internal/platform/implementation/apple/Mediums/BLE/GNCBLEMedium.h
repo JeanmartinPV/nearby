@@ -201,6 +201,30 @@ typedef void (^GNCGATTConnectionCompletionHandler)(GNCBLEGATTClient *_Nullable c
                            (nullable GNCGATTConnectionCompletionHandler)completionHandler;
 
 /**
+ * Cancels the connection, active or pending, that a call to
+ * @c connectToGATTServerForPeripheral:disconnectionHandler:completionHandler: made to a peripheral.
+ *
+ * If the connection attempt has not completed yet, its completion handler is called once, on a
+ * private queue, with an error in @c GNCBLEErrorDomain. The disconnection handler is left in place
+ * and is called when CoreBluetooth reports the disconnection.
+ *
+ * Does nothing if this medium has no GATT connection to the peripheral. Connections opened for an
+ * L2CAP channel are not affected.
+ *
+ * @param remotePeripheral The peripheral whose GATT connection is cancelled.
+ */
+- (void)cancelGATTConnectionToPeripheral:(id<GNCPeripheral>)remotePeripheral;
+
+/**
+ * Cancels every connection, active or pending, that this medium made with
+ * @c connectToGATTServerForPeripheral:disconnectionHandler:completionHandler:.
+ *
+ * Each pending completion handler is called once, on a private queue, with an error in
+ * @c GNCBLEErrorDomain.
+ */
+- (void)cancelAllGATTConnections;
+
+/**
  * Opens a L2CAP server.
  *
  * @param psmPublishedCompletionHandler Called on a private queue with @c nil if the PSM has been

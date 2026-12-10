@@ -18,6 +18,7 @@
 #import <Foundation/Foundation.h>
 #import <XCTest/XCTest.h>
 
+#import "internal/platform/implementation/apple/Mediums/BLE/GNCBLEError.h"
 #import "internal/platform/implementation/apple/Mediums/BLE/GNCBLEGATTClient.h"
 #import "internal/platform/implementation/apple/Mediums/BLE/GNCBLEGATTServer.h"
 #import "internal/platform/implementation/apple/Mediums/BLE/GNCPeripheral.h"
@@ -582,6 +583,140 @@ static NSString *const kServiceUUID = @"0000FEF3-0000-1000-8000-00805F9B34FB";
 
     [self waitForExpectations:@[ disconnectExpectation ] timeout:3];
   }
+}
+
+#pragma mark - Cancel GATT Connection
+
+// Waits until every block the medium has already queued on the main queue has run.
+- (void)waitForMainQueue {
+  XCTestExpectation *expectation = [[XCTestExpectation alloc] initWithDescription:@"Main queue."];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [expectation fulfill];
+  });
+  [self waitForExpectations:@[ expectation ] timeout:3];
+}
+
+- (void)testCancelAllGATTConnections_cancelsConnectedPeripheral {
+  GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
+  GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
+                                                    peripheralManager:nil
+                                                                queue:dispatch_get_main_queue()];
+  GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
+  __block NSInteger completionCount = 0;
+  __block NSInteger disconnectionCount = 0;
+
+  [medium connectToGATTServerForPeripheral:peripheral
+      disconnectionHandler:^() {
+        disconnectionCount++;
+      }
+      completionHandler:^(GNCBLEGATTClient *client, NSError *error) {
+        XCTAssertNotNil(client);
+        XCTAssertNil(error);
+        completionCount++;
+      }];
+  [self waitForMainQueue];
+  XCTAssertEqual(completionCount, 1);
+
+  [medium cancelAllGATTConnections];
+  [self waitForMainQueue];
+
+  XCTAssertEqualObjects(fakeCentralManager.cancelledPeripheralIdentifiers,
+                        @[ peripheral.identifier ]);
+  XCTAssertEqual(disconnectionCount, 1);
+  // A connection that has already completed is not answered a second time.
+  XCTAssertEqual(completionCount, 1);
+}
+
+- (void)testCancelGATTConnection_pendingConnectionCompletesOnceWithError {
+  GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
+  fakeCentralManager.leavesConnectionsPending = YES;
+  GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
+                                                    peripheralManager:nil
+                                                                queue:dispatch_get_main_queue()];
+  GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
+  __block NSInteger completionCount = 0;
+  __block NSError *completionError = nil;
+
+  [medium connectToGATTServerForPeripheral:peripheral
+                      disconnectionHandler:nil
+                         completionHandler:^(GNCBLEGATTClient *client, NSError *error) {
+                           XCTAssertNil(client);
+                           completionError = error;
+                           completionCount++;
+                         }];
+  [self waitForMainQueue];
+  XCTAssertEqual(completionCount, 0);
+
+  [medium cancelGATTConnectionToPeripheral:peripheral];
+  [self waitForMainQueue];
+
+  XCTAssertEqualObjects(fakeCentralManager.cancelledPeripheralIdentifiers,
+                        @[ peripheral.identifier ]);
+  XCTAssertEqual(completionCount, 1);
+  XCTAssertEqualObjects(completionError.domain, GNCBLEErrorDomain);
+  XCTAssertEqual(completionError.code, GNCBLEErrorGATTConnectionCancelled);
+
+  // Nothing is left to cancel, and the completion handler is not called again.
+  [medium cancelGATTConnectionToPeripheral:peripheral];
+  [medium cancelAllGATTConnections];
+  [self waitForMainQueue];
+
+  XCTAssertEqual(fakeCentralManager.cancelledPeripheralIdentifiers.count, 1);
+  XCTAssertEqual(completionCount, 1);
+}
+
+- (void)testCancelAllGATTConnections_skipsDisconnectedPeripheral {
+  GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
+  GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
+                                                    peripheralManager:nil
+                                                                queue:dispatch_get_main_queue()];
+  GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
+  __block NSInteger disconnectionCount = 0;
+
+  [medium connectToGATTServerForPeripheral:peripheral
+      disconnectionHandler:^() {
+        disconnectionCount++;
+      }
+      completionHandler:^(GNCBLEGATTClient *client, NSError *error) {
+        XCTAssertNotNil(client);
+      }];
+  [self waitForMainQueue];
+
+  [fakeCentralManager simulateCentralManagerDidDisconnectPeripheral:peripheral];
+  XCTAssertEqual(disconnectionCount, 1);
+
+  [medium cancelAllGATTConnections];
+  [self waitForMainQueue];
+
+  XCTAssertEqualObjects(fakeCentralManager.cancelledPeripheralIdentifiers, @[]);
+}
+
+- (void)testCancelAllGATTConnections_skipsPeripheralThatFailedToConnect {
+  GNCFakeCentralManager *fakeCentralManager = [[GNCFakeCentralManager alloc] init];
+  fakeCentralManager.didFailToConnectPeripheralError = [NSError errorWithDomain:@"fake"
+                                                                           code:0
+                                                                       userInfo:nil];
+  GNCBLEMedium *medium = [[GNCBLEMedium alloc] initWithCentralManager:fakeCentralManager
+                                                    peripheralManager:nil
+                                                                queue:dispatch_get_main_queue()];
+  GNCFakePeripheral *peripheral = [[GNCFakePeripheral alloc] init];
+  __block NSInteger completionCount = 0;
+
+  [medium connectToGATTServerForPeripheral:peripheral
+                      disconnectionHandler:nil
+                         completionHandler:^(GNCBLEGATTClient *client, NSError *error) {
+                           XCTAssertNil(client);
+                           XCTAssertNotNil(error);
+                           completionCount++;
+                         }];
+  [self waitForMainQueue];
+  XCTAssertEqual(completionCount, 1);
+
+  [medium cancelAllGATTConnections];
+  [self waitForMainQueue];
+
+  XCTAssertEqualObjects(fakeCentralManager.cancelledPeripheralIdentifiers, @[]);
+  XCTAssertEqual(completionCount, 1);
 }
 
 - (void)testRetrievePeripheralWithIdentifier_exists {

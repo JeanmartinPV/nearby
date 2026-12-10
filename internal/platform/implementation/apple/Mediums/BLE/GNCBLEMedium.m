@@ -81,6 +81,12 @@ static NSError *AlreadyScanningError() {
   // disconnected. Once disconnected, the disconnection handler is called and removed from the map.
   NSMutableDictionary<NSUUID *, GNCGATTDisconnectionHandler> *_gattDisconnectionHandlers;
 
+  // The peripherals this medium is connected or connecting to through
+  // @c connectToGATTServerForPeripheral:disconnectionHandler:completionHandler:, keyed by
+  // identifier. An entry is removed when the peripheral disconnects, fails to connect, or its
+  // connection is cancelled. Used to release links that no caller owns anymore.
+  NSMutableDictionary<NSUUID *, id<GNCPeripheral>> *_gattPeripherals;
+
   // A peripheral to L2CAP stream completion handler map. Used to track L2CAP stream attempts. When
   // a L2CAP stream attempt has succeeded or failed, the completion handler is called and removed
   // from the map.
@@ -121,6 +127,7 @@ static NSError *AlreadyScanningError() {
     }
     _gattConnectionCompletionHandlers = [NSMutableDictionary dictionary];
     _gattDisconnectionHandlers = [NSMutableDictionary dictionary];
+    _gattPeripherals = [NSMutableDictionary dictionary];
     _scanningServiceUUIDs = [NSMutableArray array];
     _l2capStreamCompletionHandlers = [NSMutableDictionary dictionary];
     _l2capPSM = 0;
@@ -286,18 +293,56 @@ static NSError *AlreadyScanningError() {
     }
     strongSelf->_gattDisconnectionHandlers[remotePeripheral.identifier] = disconnectionHandler;
     strongSelf->_gattConnectionCompletionHandlers[remotePeripheral.identifier] = completionHandler;
+    strongSelf->_gattPeripherals[remotePeripheral.identifier] = remotePeripheral;
     strongSelf->_l2capPSM = 0;
     if (GNCFeatureFlags.bleL2capEnabled) {
       [strongSelf connectToPeripheral:remotePeripheral
           withTimeout:kPeripheralConnectTimeout
           options:@{}
           timeoutCallback:^(NSError *error) {
-            if (completionHandler) {
-              completionHandler(nil, error);
+            // Take the handler out of the map so that a later connection event or a cancellation
+            // cannot call it a second time.
+            __strong __typeof__(self) timeoutSelf = weakSelf;
+            if (!timeoutSelf) {
+              return;
+            }
+            GNCGATTConnectionCompletionHandler handler =
+                timeoutSelf->_gattConnectionCompletionHandlers[remotePeripheral.identifier];
+            timeoutSelf->_gattConnectionCompletionHandlers[remotePeripheral.identifier] = nil;
+            if (handler) {
+              handler(nil, error);
             }
           }];
     } else {
       [_centralManager connectPeripheral:remotePeripheral options:@{}];
+    }
+  });
+}
+
+- (void)cancelGATTConnectionToPeripheral:(id<GNCPeripheral>)remotePeripheral {
+  NSUUID *identifier = remotePeripheral.identifier;
+  __weak __typeof__(self) weakSelf = self;
+  dispatch_async(_queue, ^{
+    __strong __typeof__(self) strongSelf = weakSelf;
+    if (!strongSelf) {
+      GNCLoggerDebug(@"GNCBLEMedium instance no longer exists when cancel gatt connection.");
+      return;
+    }
+    [strongSelf internalCancelGATTConnectionWithIdentifier:identifier];
+  });
+}
+
+- (void)cancelAllGATTConnections {
+  __weak __typeof__(self) weakSelf = self;
+  dispatch_async(_queue, ^{
+    __strong __typeof__(self) strongSelf = weakSelf;
+    if (!strongSelf) {
+      GNCLoggerDebug(@"GNCBLEMedium instance no longer exists when cancel all gatt connections.");
+      return;
+    }
+    // Iterate over a copy: each cancellation removes its entry from the map.
+    for (NSUUID *identifier in [strongSelf->_gattPeripherals allKeys]) {
+      [strongSelf internalCancelGATTConnectionWithIdentifier:identifier];
     }
   });
 }
@@ -468,6 +513,30 @@ static NSError *AlreadyScanningError() {
   }
 }
 
+- (void)internalCancelGATTConnectionWithIdentifier:(NSUUID *)identifier {
+  dispatch_assert_queue(_queue);
+  id<GNCPeripheral> peripheral = _gattPeripherals[identifier];
+  if (!peripheral) {
+    return;
+  }
+  [_gattPeripherals removeObjectForKey:identifier];
+
+  // A connection attempt that has not completed yet is answered here, once. The disconnection
+  // handler stays in its map: CoreBluetooth reports the disconnection and that consumes it.
+  GNCGATTConnectionCompletionHandler handler = _gattConnectionCompletionHandlers[identifier];
+  _gattConnectionCompletionHandlers[identifier] = nil;
+
+  GNCLoggerInfo(@"Cancelling GATT connection to peripheral %@ (pending: %@).", identifier,
+                handler ? @"YES" : @"NO");
+  [_centralManager cancelPeripheralConnection:peripheral];
+
+  if (handler) {
+    handler(nil, [NSError errorWithDomain:GNCBLEErrorDomain
+                                     code:GNCBLEErrorGATTConnectionCancelled
+                                 userInfo:nil]);
+  }
+}
+
 - (void)internalOpenL2CAPChannel:(id<GNCPeripheral>)remotePeripheral {
   dispatch_assert_queue(_queue);
 
@@ -547,6 +616,8 @@ static NSError *AlreadyScanningError() {
                          error:(nullable NSError *)error {
   dispatch_assert_queue(_queue);
   [self cancelConnectionTimeout];
+  // A peripheral that failed to connect holds no link to release.
+  [_gattPeripherals removeObjectForKey:peripheral.identifier];
   if (_l2capPSM > 0) {
     GNCOpenL2CAPStreamCompletionHandler l2capStreamCompletionhandler =
         _l2capStreamCompletionHandlers[peripheral.identifier];
@@ -568,6 +639,7 @@ static NSError *AlreadyScanningError() {
     didDisconnectPeripheral:(id<GNCPeripheral>)peripheral
                       error:(nullable NSError *)error {
   dispatch_assert_queue(_queue);
+  [_gattPeripherals removeObjectForKey:peripheral.identifier];
 
   GNCGATTDisconnectionHandler handler = _gattDisconnectionHandlers[peripheral.identifier];
   _gattDisconnectionHandlers[peripheral.identifier] = nil;

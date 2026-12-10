@@ -111,6 +111,14 @@ NS_ASSUME_NONNULL_BEGIN
   }
 }
 
+- (void)cancelGATTConnectionToPeripheral:(id<GNCPeripheral>)peripheral {
+  // Do nothing in fake.
+}
+
+- (void)cancelAllGATTConnections {
+  // Do nothing in fake.
+}
+
 - (void)openL2CAPServerWithPSMPublishedCompletionHandler:
             (GNCOpenL2CAPServerPSMPublishedCompletionHandler)psmPublishedCompletionHandler
                           channelOpenedCompletionHandler:

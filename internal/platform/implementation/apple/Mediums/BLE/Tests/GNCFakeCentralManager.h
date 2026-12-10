@@ -35,6 +35,17 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, nullable, readwrite) NSError *didFailToConnectPeripheralError;
 
 /**
+ * Leaves connection attempts pending.
+ *
+ * When @c YES, @c connectPeripheral:options: neither connects nor fails, as when the remote
+ * peripheral does not answer. Defaults to @c NO.
+ */
+@property(nonatomic, readwrite) BOOL leavesConnectionsPending;
+
+/** The identifiers of the peripherals passed to @c cancelPeripheralConnection:, in call order. */
+@property(nonatomic, readonly) NSArray<NSUUID *> *cancelledPeripheralIdentifiers;
+
+/**
  * Simulates a state update event.
  *
  * Updates the central manager state to the provided value and calls the
