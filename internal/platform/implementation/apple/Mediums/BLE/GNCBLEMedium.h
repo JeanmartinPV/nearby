@@ -190,6 +190,10 @@ typedef void (^GNCGATTConnectionCompletionHandler)(GNCBLEGATTClient *_Nullable c
 /**
  * Connects to a peripheral’s GATT server.
  *
+ * If this medium cancelled a connection to the same peripheral and CoreBluetooth has not reported
+ * the end of that attempt yet, the request waits for it, for a few seconds at most. Only the newest
+ * waiting request is kept: an older one is completed with an error in @c GNCBLEErrorDomain.
+ *
  * @param remotePeripheral The peripheral to which the central is attempting to connect.
  * @param disconnectionHandler Called on a private queue when the peripheral has been disconnected.
  * @param completionHandler Called on a private queue with a GATT client if successfully connected
@@ -206,10 +210,12 @@ typedef void (^GNCGATTConnectionCompletionHandler)(GNCBLEGATTClient *_Nullable c
  *
  * If the connection attempt has not completed yet, its completion handler is called once, on a
  * private queue, with an error in @c GNCBLEErrorDomain. The disconnection handler is left in place
- * and is called when CoreBluetooth reports the disconnection.
+ * and is called when CoreBluetooth reports the disconnection. A request still waiting for an earlier
+ * cancelled attempt is completed the same way and never connects.
  *
- * Does nothing if this medium has no GATT connection to the peripheral. Connections opened for an
- * L2CAP channel are not affected.
+ * Does nothing if this medium has no GATT connection to the peripheral, such as one opened only for
+ * an L2CAP channel. CoreBluetooth keeps one link per peripheral, though: an L2CAP channel this
+ * medium opened to a peripheral it also reached over GATT closes with that GATT connection.
  *
  * @param remotePeripheral The peripheral whose GATT connection is cancelled.
  */
@@ -221,6 +227,9 @@ typedef void (^GNCGATTConnectionCompletionHandler)(GNCBLEGATTClient *_Nullable c
  *
  * Each pending completion handler is called once, on a private queue, with an error in
  * @c GNCBLEErrorDomain.
+ *
+ * Does nothing while BLE L2CAP is enabled (@c GNCFeatureFlags.bleL2capEnabled): an L2CAP channel
+ * shares its peripheral's link, and this medium does not track which links carry one.
  */
 - (void)cancelAllGATTConnections;
 

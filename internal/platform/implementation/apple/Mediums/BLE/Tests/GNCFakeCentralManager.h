@@ -42,8 +42,30 @@ NS_ASSUME_NONNULL_BEGIN
  */
 @property(nonatomic, readwrite) BOOL leavesConnectionsPending;
 
+/**
+ * Holds terminal connection events.
+ *
+ * When @c YES, the connection, connection failure and disconnection events that
+ * @c connectPeripheral:options: and @c cancelPeripheralConnection: would deliver right away are held
+ * in call order, as CoreBluetooth reports them later. Deliver them with @c deliverHeldEvents, or
+ * drop them with @c dropHeldEvents. Defaults to @c NO.
+ */
+@property(nonatomic, readwrite) BOOL holdsTerminalEvents;
+
+/** The number of events held and not yet delivered or dropped. */
+@property(nonatomic, readonly) NSUInteger heldEventCount;
+
+/** The identifiers of the peripherals passed to @c connectPeripheral:options:, in call order. */
+@property(nonatomic, readonly) NSArray<NSUUID *> *connectionAttemptPeripheralIdentifiers;
+
 /** The identifiers of the peripherals passed to @c cancelPeripheralConnection:, in call order. */
 @property(nonatomic, readonly) NSArray<NSUUID *> *cancelledPeripheralIdentifiers;
+
+/** Delivers the held events in the order they were held. Events they cause are held again. */
+- (void)deliverHeldEvents;
+
+/** Drops the held events, as when CoreBluetooth never reports them. */
+- (void)dropHeldEvents;
 
 /**
  * Simulates a state update event.

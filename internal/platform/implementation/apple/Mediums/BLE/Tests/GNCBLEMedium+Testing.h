@@ -44,6 +44,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)setL2CAPClient:(GNCBLEL2CAPClient *)l2capClient;
 
+/**
+ * Sets how long a cancelled GATT connection attempt may go without a terminal event before it is
+ * considered ended and a connection request deferred behind it starts.
+ */
+- (void)setGATTCancellationSettleTimeout:(NSTimeInterval)timeout;
+
 @end
 
 NS_ASSUME_NONNULL_END

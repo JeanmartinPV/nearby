@@ -25,7 +25,9 @@
   CBManagerState _state;
   NSArray<CBUUID *> *_serviceUUIDs;
   NSDictionary<NSUUID *, GNCFakePeripheral *> *_peripherals;
+  NSMutableArray<NSUUID *> *_connectionAttemptPeripheralIdentifiers;
   NSMutableArray<NSUUID *> *_cancelledPeripheralIdentifiers;
+  NSMutableArray<dispatch_block_t> *_heldEvents;
 }
 
 @synthesize centralDelegate;
@@ -34,7 +36,9 @@
   self = [super init];
   if (self) {
     _state = CBManagerStateUnknown;
+    _connectionAttemptPeripheralIdentifiers = [NSMutableArray array];
     _cancelledPeripheralIdentifiers = [NSMutableArray array];
+    _heldEvents = [NSMutableArray array];
     // Add a fake peripheral
     NSUUID *identifier =
         [[NSUUID alloc] initWithUUIDString:@"11111111-1111-1111-1111-111111111111"];
@@ -56,21 +60,45 @@
 
 - (void)connectPeripheral:(id<GNCPeripheral>)peripheral
                   options:(nullable NSDictionary<NSString *, id> *)options {
+  [_connectionAttemptPeripheralIdentifiers addObject:peripheral.identifier];
   if (_leavesConnectionsPending) {
     return;
   }
-  if (_didFailToConnectPeripheralError) {
-    [centralDelegate gnc_centralManager:self
-             didFailToConnectPeripheral:peripheral
-                                  error:_didFailToConnectPeripheralError];
+  // Held events capture the fake weakly: the delegate, which owns it, may be gone by then.
+  __weak __typeof__(self) weakSelf = self;
+  NSError *error = _didFailToConnectPeripheralError;
+  if (error) {
+    [self deliverOrHoldEvent:^{
+      __typeof__(self) strongSelf = weakSelf;
+      [strongSelf.centralDelegate gnc_centralManager:strongSelf
+                          didFailToConnectPeripheral:peripheral
+                                               error:error];
+    }];
     return;
   }
-  [centralDelegate gnc_centralManager:self didConnectPeripheral:peripheral];
+  [self deliverOrHoldEvent:^{
+    __typeof__(self) strongSelf = weakSelf;
+    [strongSelf.centralDelegate gnc_centralManager:strongSelf didConnectPeripheral:peripheral];
+  }];
 }
 
 - (void)cancelPeripheralConnection:(id<GNCPeripheral>)peripheral {
   [_cancelledPeripheralIdentifiers addObject:peripheral.identifier];
-  [centralDelegate gnc_centralManager:self didDisconnectPeripheral:peripheral error:nil];
+  __weak __typeof__(self) weakSelf = self;
+  [self deliverOrHoldEvent:^{
+    __typeof__(self) strongSelf = weakSelf;
+    [strongSelf.centralDelegate gnc_centralManager:strongSelf
+                           didDisconnectPeripheral:peripheral
+                                             error:nil];
+  }];
+}
+
+- (void)deliverOrHoldEvent:(dispatch_block_t)event {
+  if (_holdsTerminalEvents) {
+    [_heldEvents addObject:event];
+    return;
+  }
+  event();
 }
 
 - (void)stopScan {
@@ -92,8 +120,28 @@
   return _serviceUUIDs;
 }
 
+- (NSArray<NSUUID *> *)connectionAttemptPeripheralIdentifiers {
+  return [_connectionAttemptPeripheralIdentifiers copy];
+}
+
 - (NSArray<NSUUID *> *)cancelledPeripheralIdentifiers {
   return [_cancelledPeripheralIdentifiers copy];
+}
+
+- (NSUInteger)heldEventCount {
+  return _heldEvents.count;
+}
+
+- (void)deliverHeldEvents {
+  NSArray<dispatch_block_t> *events = [_heldEvents copy];
+  [_heldEvents removeAllObjects];
+  for (dispatch_block_t event in events) {
+    event();
+  }
+}
+
+- (void)dropHeldEvents {
+  [_heldEvents removeAllObjects];
 }
 
 - (void)simulateCentralManagerDidUpdateState:(CBManagerState)fakeState {
