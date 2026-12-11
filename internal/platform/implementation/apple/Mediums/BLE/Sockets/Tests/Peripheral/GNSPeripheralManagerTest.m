@@ -35,6 +35,24 @@
 }
 @end
 
+// Like CoreBluetooth, drops `-addService:` unless the manager is powered on ("API MISUSE"), without
+// ever calling `-peripheralManager:didAddService:error:` for it. The dropped call is still counted
+// in `addServiceCount`. In the powered-on state it behaves exactly like `GNSFakePeripheralManager`.
+@interface GNSPoweredOnOnlyFakePeripheralManager : GNSFakePeripheralManager
+@end
+
+@implementation GNSPoweredOnOnlyFakePeripheralManager
+
+- (void)addService:(CBMutableService *)service {
+  if (self.state != CBManagerStatePoweredOn) {
+    self.addServiceCount++;
+    return;
+  }
+  [super addService:service];
+}
+
+@end
+
 @interface TestGNSPeripheralManager : GNSPeripheralManager
 @property(nonatomic, strong) GNSFakePeripheralManager *fakeCBPeripheralManager;
 @property(nonatomic, strong) NSDictionary<id, id> *cbOptions;
@@ -47,9 +65,10 @@
                                                    queue:(dispatch_queue_t)queue
                                                  options:(NSDictionary<NSString *, id> *)options {
   _cbOptions = options;
-  self.fakeCBPeripheralManager = [[GNSFakePeripheralManager alloc] initWithDelegate:delegate
-                                                                              queue:queue
-                                                                            options:options];
+  self.fakeCBPeripheralManager =
+      [[GNSPoweredOnOnlyFakePeripheralManager alloc] initWithDelegate:delegate
+                                                                queue:queue
+                                                              options:options];
   self.fakeCBPeripheralManager.delegate = delegate;
   return (CBPeripheralManager *)self.fakeCBPeripheralManager;
 }
@@ -363,6 +382,130 @@
 
   serviceManager.advertising = NO;
   [self checkAdvertisementData:nil];
+}
+
+#pragma mark - Adding a service before CoreBluetooth reports its state
+
+// A real service manager: unlike `GNSFakePeripheralServiceManager`, it reaches the `Added` state
+// and calls its completion from `-didAddCBServiceWithError:`, which is what `BleMedium` waits for.
+- (GNSPeripheralServiceManager *)advertisingServiceManagerWithUUID:(CBUUID *)serviceUUID {
+  GNSPeripheralServiceManager *serviceManager =
+      [[GNSPeripheralServiceManager alloc] initWithBleServiceUUID:serviceUUID
+                                         addPairingCharacteristic:NO
+                                        shouldAcceptSocketHandler:^BOOL(GNSSocket *socket) {
+                                          return NO;
+                                        }
+                                                            queue:dispatch_get_main_queue()];
+  serviceManager.advertising = YES;
+  return serviceManager;
+}
+
+// Runs every block already queued on the main queue.
+- (void)drainMainQueue {
+  XCTestExpectation *drained = [[XCTestExpectation alloc] initWithDescription:@"main queue drained"];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [drained fulfill];
+  });
+  [self waitForExpectations:@[ drained ] timeout:1.0];
+}
+
+// Mirrors `BleMedium::OpenServerSocket`: `-addPeripheralServiceManager:` and then `-start`. The add
+// runs asynchronously on the queue, so it sees the manager started while CoreBluetooth has not
+// reported a state yet (`CBManagerStateUnknown` until `-peripheralManagerDidUpdateState:`).
+- (void)addServiceManagerBeforeStateUpdate:(GNSPeripheralServiceManager *)serviceManager
+                                completion:(GNSErrorHandler)completion {
+  [_peripheralManager addPeripheralServiceManager:serviceManager
+                        bleServiceAddedCompletion:completion];
+  [_peripheralManager start];
+  _peripheralManager.fakeCBPeripheralManager.state = CBManagerStateUnknown;
+  [self drainMainQueue];
+}
+
+- (void)testAddServiceManagerBeforeStateUpdateDoesNotAddService {
+  CBUUID *serviceUUID = [CBUUID UUIDWithString:@"FEF3"];
+  GNSPeripheralServiceManager *serviceManager =
+      [self advertisingServiceManagerWithUUID:serviceUUID];
+  __block int completionCount = 0;
+  [self addServiceManagerBeforeStateUpdate:serviceManager
+                                completion:^(NSError *error) {
+                                  completionCount++;
+                                }];
+
+  XCTAssertTrue(_peripheralManager.isStarted);
+  XCTAssertEqual(_peripheralManager.fakeCBPeripheralManager.addServiceCount, 0);
+  XCTAssertEqual(serviceManager.cbServiceState, GNSBluetoothServiceStateNotAdded);
+  XCTAssertNil(serviceManager.cbService);
+  XCTAssertEqual(completionCount, 0);
+  XCTAssertNil(_peripheralManager->_advertisementInProgressData);
+}
+
+- (void)testServiceManagerAddedBeforeStateUpdateIsAddedOnceOnPowerOn {
+  CBUUID *serviceUUID = [CBUUID UUIDWithString:@"FEF3"];
+  GNSPeripheralServiceManager *serviceManager =
+      [self advertisingServiceManagerWithUUID:serviceUUID];
+  XCTestExpectation *added = [[XCTestExpectation alloc] initWithDescription:@"service added"];
+  added.assertForOverFulfill = NO;
+  __block int completionCount = 0;
+  __block NSError *completionError = nil;
+  [self addServiceManagerBeforeStateUpdate:serviceManager
+                                completion:^(NSError *error) {
+                                  completionCount++;
+                                  completionError = error;
+                                  [added fulfill];
+                                }];
+
+  GNSFakePeripheralManager *fakeCBPeripheralManager = _peripheralManager.fakeCBPeripheralManager;
+  fakeCBPeripheralManager.state = CBManagerStatePoweredOn;
+  [_peripheralManager peripheralManagerDidUpdateState:(CBPeripheralManager *)fakeCBPeripheralManager];
+  [self waitForExpectations:@[ added ] timeout:1.0];
+  [self drainMainQueue];
+
+  XCTAssertEqual(completionCount, 1);
+  XCTAssertNil(completionError);
+  XCTAssertEqual(fakeCBPeripheralManager.addServiceCount, 1);
+  XCTAssertEqual(fakeCBPeripheralManager.services.count, 1);
+  XCTAssertNotNil(serviceManager.cbService);
+  XCTAssertTrue(fakeCBPeripheralManager.services.firstObject == serviceManager.cbService);
+  XCTAssertEqual(serviceManager.cbServiceState, GNSBluetoothServiceStateAdded);
+  XCTAssertEqualObjects(
+      _peripheralManager->_advertisementInProgressData[CBAdvertisementDataServiceUUIDsKey],
+      @[ serviceUUID ]);
+}
+
+- (void)testAddServiceManagerWhenPoweredOnAddsServiceImmediately {
+  [_peripheralManager start];
+  [self updatePeripheralManagerWithPeripheralManagerState:CBPeripheralManagerStatePoweredOn
+                                expectedAdvertisementData:nil];
+  GNSFakePeripheralManager *fakeCBPeripheralManager = _peripheralManager.fakeCBPeripheralManager;
+
+  CBUUID *serviceUUID = [CBUUID UUIDWithString:@"FEF3"];
+  GNSPeripheralServiceManager *serviceManager =
+      [self advertisingServiceManagerWithUUID:serviceUUID];
+  XCTestExpectation *added = [[XCTestExpectation alloc] initWithDescription:@"service added"];
+  added.assertForOverFulfill = NO;
+  __block int completionCount = 0;
+  __block NSError *completionError = nil;
+  [_peripheralManager addPeripheralServiceManager:serviceManager
+                        bleServiceAddedCompletion:^(NSError *error) {
+                          completionCount++;
+                          completionError = error;
+                          [added fulfill];
+                        }];
+  // The add block itself calls `-addService:`; no further state update is needed.
+  [self drainMainQueue];
+  XCTAssertEqual(fakeCBPeripheralManager.addServiceCount, 1);
+
+  [self waitForExpectations:@[ added ] timeout:1.0];
+  [self drainMainQueue];
+
+  XCTAssertEqual(completionCount, 1);
+  XCTAssertNil(completionError);
+  XCTAssertEqual(fakeCBPeripheralManager.addServiceCount, 1);
+  XCTAssertEqual(fakeCBPeripheralManager.services.count, 1);
+  XCTAssertEqual(serviceManager.cbServiceState, GNSBluetoothServiceStateAdded);
+  // The advertisement data is not checked here: the power on before adding already recorded an
+  // advertisement with no services, and `-peripheralManagerDidStartAdvertising:error:` (which
+  // clears it) never runs because this class does not call `-startAdvertising:`.
 }
 
 #pragma mark - Subscribe/unsubscribe characteristics

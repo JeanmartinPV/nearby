@@ -169,6 +169,17 @@ static NSTimeInterval gKBTCrashLoopMaxTimeBetweenResetting = 15.f;
 }
 
 - (void)addBleServiceForServiceManager:(GNSPeripheralServiceManager *)peripheralServiceManager {
+  // `_started` only means that the CBPeripheralManager exists, not that CoreBluetooth has reported
+  // its state: right after `-start` the state is still `CBManagerStateUnknown`. CoreBluetooth
+  // drops `-addService:` in that state, and once the service left `NotAdded` it would never be
+  // added again. Wait for a state where services can be added (see
+  // `-peripheralManagerDidUpdateState:`), which adds every service that is still `NotAdded`.
+  CBManagerState cbState = _cbPeripheralManager.state;
+  if ((cbState != CBManagerStatePoweredOn) && (cbState != CBManagerStatePoweredOff)) {
+    GNCLoggerInfo(@"Defer adding BLE service %@ until power on or power off (state %@)",
+                  peripheralServiceManager.serviceUUID, CBManagerStateString(cbState));
+    return;
+  }
   if (peripheralServiceManager.cbServiceState != GNSBluetoothServiceStateNotAdded) {
     // Ignored if the peripheralServiceManager.cbService was already added.
     return;
