@@ -362,8 +362,22 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
   [self processWeaveWriteRequest:request];
 }
 
+// Runs |block| on the peripheral manager queue, where each packet sent to a socket takes its packet
+// counter and is queued for the central in one step, so that the packets reach the central in
+// counter order: right away when already running on that queue, otherwise asynchronously. Runs it
+// right away when there is no peripheral manager queue.
+- (void)performOnPeripheralManagerQueue:(dispatch_block_t)block {
+  if (_peripheralManager.queue) {
+    [_peripheralManager performOnQueue:block];
+  } else {
+    block();
+  }
+}
+
 // This method sends |packet| fitting a single characteristic write to |socket|. All packets send by
-// this class (not the socket) must use this method.
+// this class (not the socket) must use this method. Call it in the same step that took |packet|'s
+// counter from |socket|, on the peripheral manager queue (see -performOnPeripheralManagerQueue:),
+// so that no chunk of the socket's sends takes a counter in between.
 - (void)sendPacket:(GNSWeavePacket *)packet
           toSocket:(GNSSocket *)socket
         completion:(void (^)(void))completion {
@@ -469,16 +483,17 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
       });
     }
   };
-  dispatch_queue_t peripheralManagerQueue = _peripheralManager.queue;
-  if (!peripheralManagerQueue) {
+  if (!_peripheralManager.queue) {
     callCompletion(GNSErrorWithCode(GNSErrorNoConnection));
     return;
   }
   // Queue the handler on the peripheral manager queue, where the pending handlers of a socket are
   // called and where they are flushed when the socket disconnects. The caller can be on another
   // queue: queueing the handler from there could add it after that flush, and nothing would call
-  // it again.
-  dispatch_async(peripheralManagerQueue, ^{
+  // it again. A chunk of the socket's send calls this on that queue, right after taking its packet
+  // counter (see -[GNSSocket sendChunkScheduler]), and the handler is queued right away, before any
+  // other packet can take the next counter.
+  [_peripheralManager performOnQueue:^{
     [_peripheralManager
         updateOutgoingCharOnSocket:socket
                        withHandler:^{
@@ -503,7 +518,7 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
                          }
                          return wasSent;
                        }];
-  });
+  }];
 }
 
 - (NSUUID *)socketServiceIdentifier:(GNSSocket *)socket {
@@ -511,24 +526,29 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
 }
 
 - (void)disconnectSocket:(GNSSocket *)socket {
-  if (!socket.isConnected) {
-    return;
-  }
-  // The Weave protocol has no disconnect signal. As a temporary solution, we send an error
-  // packet, as this will cause the central to disconnect.
-  GNSWeaveErrorPacket *errorPacket =
-      [[GNSWeaveErrorPacket alloc] initWithPacketCounter:socket.sendPacketCounter];
-  __weak __typeof__(self) weakSelf = self;
-  [self sendPacket:errorPacket
-          toSocket:socket
-        completion:^{
-          // The socket is already removed if the central unsubscribed before this runs, for example
-          // while the packet was pending. Removing it again would tell its delegate a second time.
-          if (weakSelf && socket.isConnected) {
-            GNCLoggerInfo(@"Error packet sent (to force the central to disconnect).");
-            [weakSelf removeSocket:socket withError:nil];
-          }
-        }];
+  // The socket can be disconnected from any queue. The error packet takes its counter on the
+  // peripheral manager queue, after the data packets the socket has already queued there.
+  [self performOnPeripheralManagerQueue:^{
+    if (!socket.isConnected) {
+      return;
+    }
+    // The Weave protocol has no disconnect signal. As a temporary solution, we send an error
+    // packet, as this will cause the central to disconnect.
+    GNSWeaveErrorPacket *errorPacket =
+        [[GNSWeaveErrorPacket alloc] initWithPacketCounter:socket.sendPacketCounter];
+    __weak __typeof__(self) weakSelf = self;
+    [self sendPacket:errorPacket
+            toSocket:socket
+          completion:^{
+            // The socket is already removed if the central unsubscribed before this runs, for
+            // example while the packet was pending. Removing it again would tell its delegate a
+            // second time.
+            if (weakSelf && socket.isConnected) {
+              GNCLoggerInfo(@"Error packet sent (to force the central to disconnect).");
+              [weakSelf removeSocket:socket withError:nil];
+            }
+          }];
+  }];
 }
 
 - (void)socketWillBeDeallocated:(GNSSocket *)socket {
@@ -552,6 +572,12 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
     socket = nil;
   }
   socket = [[GNSSocket alloc] initWithOwner:self centralPeer:central queue:_queue];
+  // The chunks of the socket's sends take their packet counters on the peripheral manager queue,
+  // like the packets this class sends to the socket.
+  __weak __typeof__(self) weakManager = self;
+  socket.sendChunkScheduler = ^(dispatch_block_t sendChunk) {
+    [weakManager performOnPeripheralManagerQueue:sendChunk];
+  };
   if (packet.maxVersion < kWeaveVersionSupported || packet.minVersion > kWeaveVersionSupported) {
     GNCLoggerError(@"Unsupported Weave version range: [%d, %d].", packet.minVersion,
                    packet.maxVersion);

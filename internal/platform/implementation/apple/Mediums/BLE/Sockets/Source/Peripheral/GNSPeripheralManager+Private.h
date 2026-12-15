@@ -35,6 +35,12 @@ typedef BOOL (^GNSUpdateValueHandler)();
  */
 @property(nonatomic, readonly) dispatch_queue_t queue;
 
+/**
+ * Runs |block| on |queue|: right away when the caller already runs on that queue, otherwise
+ * asynchronously.
+ */
+- (void)performOnQueue:(dispatch_block_t)block;
+
 /** Test initializer. */
 - (instancetype)initWithPeripheralManager:(CBPeripheralManager *)peripheralManager;
 

@@ -80,6 +80,14 @@
 @property(nonatomic, readonly) id<GNSSocketOwner> owner;
 @property(nonatomic, readonly) dispatch_queue_t queue;
 
+/**
+ * Runs each chunk of a send: the chunk takes the next send packet counter and passes its packet to
+ * -[GNSSocketOwner sendData:socket:completion:]. When nil, the chunk runs on the calling queue. An
+ * owner that queues its outgoing packets on a queue of its own sets it, so that each chunk takes
+ * its counter on that queue, in the same order as the packets the owner sends to the socket.
+ */
+@property(nonatomic, copy) void (^sendChunkScheduler)(dispatch_block_t sendChunk);
+
 - (instancetype)initWithOwner:(id<GNSSocketOwner>)owner
                   centralPeer:(CBCentral *)centralPeer
                   queue:(dispatch_queue_t)queue;

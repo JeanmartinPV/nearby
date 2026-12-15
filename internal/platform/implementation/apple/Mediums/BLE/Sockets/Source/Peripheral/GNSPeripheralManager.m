@@ -41,6 +41,10 @@ static NSInteger gKBTCrashLoopMinNumberOfResetting = 5;
 // resetting episode to be considered a Bluetooth daemon crash loop.
 static NSTimeInterval gKBTCrashLoopMaxTimeBetweenResetting = 15.f;
 
+// Key of the queue-specific value that tells whether the caller runs on a peripheral manager's
+// queue. Its value on that queue is the queue itself.
+static void *kGNSPeripheralManagerQueueKey = &kGNSPeripheralManagerQueueKey;
+
 @interface GNSPeripheralManager () {
   // key: -[GNSPeripheralServiceManager serviceUUID], value: GNSPeripheralServiceManager
   NSMapTable *_peripheralServiceManagers;
@@ -82,6 +86,10 @@ static NSTimeInterval gKBTCrashLoopMaxTimeBetweenResetting = 15.f;
     _peripheralServiceManagers = [NSMapTable strongToWeakObjectsMapTable];
     _btCrashLastResettingDate = [NSDate dateWithTimeIntervalSince1970:0];
     _queue = queue;
+    if (queue) {
+      dispatch_queue_set_specific(queue, kGNSPeripheralManagerQueueKey, (__bridge void *)queue,
+                                  NULL);
+    }
 
 #if TARGET_OS_IPHONE
     _backgroundTaskId = UIBackgroundTaskInvalid;
@@ -313,6 +321,14 @@ static NSTimeInterval gKBTCrashLoopMaxTimeBetweenResetting = 15.f;
 }
 
 #pragma mark - Private
+
+- (void)performOnQueue:(dispatch_block_t)block {
+  if (dispatch_get_specific(kGNSPeripheralManagerQueueKey) == (__bridge void *)_queue) {
+    block();
+  } else {
+    dispatch_async(_queue, block);
+  }
+}
 
 - (void)updateOutgoingCharOnSocket:(GNSSocket *)socket withHandler:(GNSUpdateValueHandler)handler {
   NSUUID *socketIdentifier = socket.socketIdentifier;

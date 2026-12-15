@@ -107,7 +107,7 @@ typedef void (^GNSIncomingChunkReceivedBlock)(NSData *incomingData);
                   if (newOffset < totalDataSize) {
                     // Dispatch async to avoid stack overflow on large payloads.
                     dispatch_async(self.queue, ^{
-                      self.sendChunkCallback(newOffset);
+                      [self sendChunkAtOffset:newOffset];
                     });
                   } else {
                     GNCLoggerInfo(@"Finished sending payload");
@@ -117,7 +117,20 @@ typedef void (^GNSIncomingChunkReceivedBlock)(NSData *incomingData);
                 }
               }];
   };
-  self.sendChunkCallback(0);
+  [self sendChunkAtOffset:0];
+}
+
+// Runs the chunk of the current send that starts at |offset|, through |sendChunkScheduler| when the
+// owner set one.
+- (void)sendChunkAtOffset:(NSUInteger)offset {
+  GNSSendChunkBlock sendChunk = self.sendChunkCallback;
+  if (self.sendChunkScheduler) {
+    self.sendChunkScheduler(^{
+      sendChunk(offset);
+    });
+  } else {
+    sendChunk(offset);
+  }
 }
 
 - (void)disconnect {

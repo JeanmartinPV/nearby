@@ -87,6 +87,7 @@ static const NSInteger kPacketSize = 20;
 @property(nonatomic) XCTestExpectation *connectedExpectation;
 @property(nonatomic) XCTestExpectation *disconnectExpectation;
 @property(nonatomic) int disconnectCount;
+@property(nonatomic) NSError *disconnectError;
 // Called on each disconnection, after `disconnectCount` is incremented.
 @property(nonatomic, copy) void (^disconnectHandler)(void);
 @end
@@ -103,6 +104,7 @@ static const NSInteger kPacketSize = 20;
 
 - (void)socket:(GNSSocket *)socket didDisconnectWithError:(NSError *)error {
   self.disconnectCount++;
+  self.disconnectError = error;
   if (self.disconnectHandler) {
     self.disconnectHandler();
   }
@@ -1524,9 +1526,9 @@ static NSString *GNSPacketSequence(NSArray<NSData *> *values) {
   XCTAssertEqualObjects([self packetsSentSince:sentBefore], @"D1");
 }
 
-// The socket is disconnected from `_queue` after the second fragment is built, and before that
-// fragment reaches the peripheral manager: the send of a fragment hops to the peripheral manager
-// queue after the fragment takes its packet counter. The disconnect packet takes the next counter.
+// The socket is disconnected from `_queue` as the second fragment is built: the disconnect is queued
+// after the fragment started, so the fragment takes its packet counter and is queued for the
+// central first, and the disconnect packet takes the next counter and goes out after it.
 - (void)testThreeFragmentSendFailsOnceWhenSocketDisconnectsAsSecondFragmentIsBuilt {
   [self setUpSendDataManagers];
   GNCFakeCBCentral *central = [self fakeCentral];
@@ -1553,13 +1555,262 @@ static NSString *GNSPacketSequence(NSArray<NSData *> *values) {
   XCTAssertEqual(completion.count, 1);
   XCTAssertEqualObjects(completion.error.domain, kGNSSocketsErrorDomain);
   XCTAssertEqual(completion.error.code, GNSErrorNoConnection);
-  // The first two fragments and the disconnect packet are sent, each with its own counter, in an
-  // order this test does not check: the disconnect packet can go out before the second fragment.
-  // The third fragment is never sent, and nothing is sent once the socket is removed.
-  NSArray<NSString *> *packets = [[[self packetsSentSince:sentBefore]
-      componentsSeparatedByString:@" "] sortedArrayUsingSelector:@selector(compare:)];
-  XCTAssertEqualObjects(packets, (@[ @"D1", @"D2", @"E3" ]));
+  // The central reads the packets in counter order: a packet out of order makes it drop the
+  // connection with a wrong packet counter error, and the packets after it are lost. The third
+  // fragment is never sent, and nothing is sent once the socket is removed.
+  XCTAssertEqualObjects([self packetsSentSince:sentBefore], @"D1 D2 E3");
   XCTAssertEqual(sentWhenRemoved, peripheralManager.sentValues.count);
+}
+
+#pragma mark - Packet counter order
+
+// Writes from `central` a data packet whose counter is not the one the peripheral expects, on the
+// calling queue, which must be `_queue`.
+- (void)writeDataPacketWithWrongCounterFromCentral:(GNCFakeCBCentral *)central {
+  GNSFakeCBATTRequest *request = [[GNSFakeCBATTRequest alloc] init];
+  request.central = (CBCentral *)central;
+  request.characteristic = _peripheralServiceManager.weaveIncomingCharacteristic;
+  // The connection request used counter 0, so the peripheral expects 1.
+  GNSWeaveDataPacket *packet =
+      [[GNSWeaveDataPacket alloc] initWithPacketCounter:5
+                                            firstPacket:YES
+                                             lastPacket:YES
+                                                   data:[NSData dataWithBytes:"b" length:1]];
+  request.value = [packet serialize];
+  [_peripheralServiceManager processWriteRequest:(CBATTRequest *)request];
+}
+
+// The central writes a packet with a wrong counter: the peripheral sends it an error packet, and
+// only then removes the socket.
+- (void)testWrongCounterFromCentralSendsErrorPacketBeforeRemovingSocket {
+  [self setUpSendDataManagers];
+  GNCFakeCBCentral *central = [self fakeCentral];
+  GNSSocket *socket = [self connectSocketFromCentral:central];
+  GNSTestUpdateValuePeripheralManager *peripheralManager = _peripheralManager;
+  NSUInteger sentBefore = peripheralManager.sentValues.count;
+  GNSFakeSocketDelegate *delegate = [[GNSFakeSocketDelegate alloc] init];
+  __block NSUInteger sentWhenRemoved = NSNotFound;
+  delegate.disconnectHandler = ^{
+    sentWhenRemoved = peripheralManager.sentValues.count;
+  };
+  socket.delegate = delegate;
+
+  dispatch_sync(_queue, ^{
+    // The fake central is not a CBCentral, see -sendThreeFragmentsOnSocket:secondFragment:.
+    socket.packetSize = kPacketSize;
+    [self writeDataPacketWithWrongCounterFromCentral:central];
+  });
+  [self drainQueue];
+
+  XCTAssertEqualObjects([self packetsSentSince:sentBefore], @"E1");
+  XCTAssertEqual(sentWhenRemoved, sentBefore + 1);
+  XCTAssertFalse(socket.isConnected);
+  XCTAssertEqual(delegate.disconnectCount, 1);
+  XCTAssertEqualObjects(delegate.disconnectError.domain, kGNSSocketsErrorDomain);
+  XCTAssertEqual(delegate.disconnectError.code, GNSErrorWrongWeavePacketCounter);
+}
+
+// The first fragment of a payload is sent from the queue of the connection above the socket while
+// the peripheral manager queue sends the socket an error packet: the disconnect packet, or the one
+// for a packet with a wrong counter from the central. In half of the iterations the peripheral
+// manager queue waits for the send call to return before sending the error packet, so that a
+// fragment that took its counter on the sender's queue would hold the counter before the error
+// packet. In the others the two race. Either way the packets reach the central with consecutive
+// counters, in order, nothing is sent once the socket is removed, and the send completes once.
+- (void)testFirstFragmentFromAnotherQueueRacingErrorPacketKeepsCounterOrder {
+  static const int kIterations = 200;
+  [self setUpSendDataManagers];
+  dispatch_queue_t senderQueue =
+      dispatch_queue_create("GNSPeripheralServiceManagerTest.sender", DISPATCH_QUEUE_SERIAL);
+  GNSTestUpdateValuePeripheralManager *peripheralManager = _peripheralManager;
+  // The connection confirm packet used counter 0. "E1": the fragment saw the socket removed.
+  NSSet<NSString *> *validSequences = [NSSet setWithArray:@[ @"D1 E2", @"E1 D2", @"E1" ]];
+
+  for (int iteration = 0; iteration < kIterations; iteration++) {
+    GNCFakeCBCentral *central = [self fakeCentral];
+    GNSSocket *socket = [self connectSocketFromCentral:central];
+    dispatch_sync(_queue, ^{
+      // The fake central is not a CBCentral, see -sendThreeFragmentsOnSocket:secondFragment:.
+      socket.packetSize = kPacketSize;
+    });
+    NSUInteger sentBefore = peripheralManager.sentValues.count;
+    GNSFakeSocketDelegate *delegate = [[GNSFakeSocketDelegate alloc] init];
+    __block NSUInteger sentWhenRemoved = NSNotFound;
+    delegate.disconnectHandler = ^{
+      sentWhenRemoved = peripheralManager.sentValues.count;
+    };
+    socket.delegate = delegate;
+
+    BOOL wrongCounterFromCentral = (iteration % 2 == 1);
+    BOOL waitForSendCall = (iteration % 4 < 2);
+    NSTimeInterval raceDelay = (iteration % 5) * 0.0001;
+    dispatch_semaphore_t sendCalled = dispatch_semaphore_create(0);
+    dispatch_async(_queue, ^{
+      if (waitForSendCall) {
+        dispatch_semaphore_wait(sendCalled, dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC));
+      } else {
+        [NSThread sleepForTimeInterval:raceDelay];
+      }
+      if (wrongCounterFromCentral) {
+        [self writeDataPacketWithWrongCounterFromCentral:central];
+      } else {
+        [socket disconnect];
+      }
+    });
+    GNSSendCompletionRecorder *completion = [[GNSSendCompletionRecorder alloc] init];
+    dispatch_async(senderQueue, ^{
+      [socket sendData:[NSData dataWithBytes:"a" length:1]
+          progressHandler:nil
+               completion:completion.completion];
+      dispatch_semaphore_signal(sendCalled);
+    });
+
+    BOOL completed =
+        dispatch_semaphore_wait(completion.called,
+                                dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC)) == 0;
+    [self drainQueueRounds:8];
+    NSString *sequence = [self packetsSentSince:sentBefore];
+    if (!completed || completion.count != 1 || ![validSequences containsObject:sequence] ||
+        sentWhenRemoved != peripheralManager.sentValues.count || delegate.disconnectCount != 1) {
+      XCTFail(@"Iteration %d (%@): sent \"%@\", %d completions, %d disconnections", iteration,
+              wrongCounterFromCentral ? @"wrong counter" : @"disconnect", sequence,
+              completion.count, delegate.disconnectCount);
+      break;
+    }
+  }
+}
+
+#pragma mark - Last message, then disconnect
+
+// Describes data packets 1 to `dataPackets` followed by an error packet, see `GNSPacketSequence`.
+static NSString *GNSDataThenErrorSequence(int dataPackets) {
+  NSMutableArray<NSString *> *packets = [NSMutableArray array];
+  for (int counter = 1; counter <= dataPackets; counter++) {
+    [packets addObject:[NSString stringWithFormat:@"D%d", counter]];
+  }
+  [packets addObject:[NSString stringWithFormat:@"E%d", dataPackets + 1]];
+  return [packets componentsJoinedByString:@" "];
+}
+
+// Sends a payload of `chunkCount` chunks on a new socket from a queue other than the peripheral
+// manager queue, then disconnects the socket from that same queue: right after the send call
+// returns or, when `waitForCompletion`, once the send completed. This is what the connection above
+// the socket does when it writes a last message and closes.
+//
+// The disconnect does not wait for a send in progress. Its packet goes out right after the chunks
+// queued before it, the rest of the payload is not sent, and the send then fails. The first chunk is
+// always queued before the disconnect. How many more are depends on scheduling, unless the
+// peripheral manager queue is held until both calls return, as in half of the immediate iterations:
+// then it is exactly one.
+//
+// When the peripheral manager queue is not held, the next chunk can already be scheduled when the
+// disconnect packet is queued. The socket stays connected until the disconnect packet is sent, so
+// that chunk is sent after it, with the next counter ("D1 E2 D3"). The central has disconnected by
+// then. The iterations accept that one packet and count them.
+//
+// Each iteration must send data packets from counter 1 on and then the disconnect packet, with
+// consecutive counters; complete the send once, with no error if and only if every chunk was sent;
+// send nothing once the socket is removed; and tell the delegate once.
+- (void)checkSendThenDisconnectFromOutsideQueueWithChunkCount:(int)chunkCount
+                                            waitForCompletion:(BOOL)waitForCompletion {
+  static const int kIterations = 200;
+  [self setUpSendDataManagers];
+  dispatch_queue_t senderQueue =
+      dispatch_queue_create("GNSPeripheralServiceManagerTest.sender", DISPATCH_QUEUE_SERIAL);
+  GNSTestUpdateValuePeripheralManager *peripheralManager = _peripheralManager;
+  // A data packet carries the packet size minus its 1-byte header.
+  NSData *payload = [NSMutableData dataWithLength:(chunkCount - 1) * (kPacketSize - 1) + 1];
+  int dataAfterDisconnectPacketIterations = 0;
+
+  for (int iteration = 0; iteration < kIterations; iteration++) {
+    GNCFakeCBCentral *central = [self fakeCentral];
+    GNSSocket *socket = [self connectSocketFromCentral:central];
+    dispatch_sync(_queue, ^{
+      // The fake central is not a CBCentral, see -sendThreeFragmentsOnSocket:secondFragment:.
+      socket.packetSize = kPacketSize;
+    });
+    NSUInteger sentBefore = peripheralManager.sentValues.count;
+    GNSFakeSocketDelegate *delegate = [[GNSFakeSocketDelegate alloc] init];
+    __block NSUInteger sentWhenRemoved = NSNotFound;
+    dispatch_semaphore_t removed = dispatch_semaphore_create(0);
+    delegate.disconnectHandler = ^{
+      sentWhenRemoved = peripheralManager.sentValues.count;
+      dispatch_semaphore_signal(removed);
+    };
+    socket.delegate = delegate;
+
+    // Waiting for the completion needs the peripheral manager queue, so it is never held then.
+    BOOL holdPeripheralManagerQueue = !waitForCompletion && (iteration % 2 == 0);
+    dispatch_semaphore_t senderDone = dispatch_semaphore_create(0);
+    if (holdPeripheralManagerQueue) {
+      dispatch_async(_queue, ^{
+        dispatch_semaphore_wait(senderDone,
+                                dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC));
+      });
+    }
+    GNSSendCompletionRecorder *completion = [[GNSSendCompletionRecorder alloc] init];
+    dispatch_async(senderQueue, ^{
+      [socket sendData:payload progressHandler:nil completion:completion.completion];
+      if (waitForCompletion) {
+        dispatch_semaphore_wait(completion.called,
+                                dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC));
+      }
+      [socket disconnect];
+      dispatch_semaphore_signal(senderDone);
+    });
+
+    BOOL wasRemoved =
+        dispatch_semaphore_wait(removed, dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC)) ==
+        0;
+    [self drainQueueRounds:8];
+    NSString *sequence = [self packetsSentSince:sentBefore];
+    int dataPackets = (int)[[sequence componentsSeparatedByString:@"D"] count] - 1;
+    int minDataPackets = (waitForCompletion ? chunkCount : 1);
+    int maxDataPackets = (holdPeripheralManagerQueue ? 1 : chunkCount);
+    BOOL dataAfterDisconnectPacket =
+        !waitForCompletion && !holdPeripheralManagerQueue && dataPackets >= 2 &&
+        [sequence isEqualToString:[GNSDataThenErrorSequence(dataPackets - 1)
+                                      stringByAppendingFormat:@" D%d", dataPackets + 1]];
+    if (dataAfterDisconnectPacket) {
+      dataAfterDisconnectPacketIterations++;
+    }
+    BOOL validSequence = ([sequence isEqualToString:GNSDataThenErrorSequence(dataPackets)] ||
+                          dataAfterDisconnectPacket) &&
+                         dataPackets >= minDataPackets && dataPackets <= maxDataPackets;
+    BOOL completedAsExpected =
+        (dataPackets == chunkCount) ? (completion.error == nil)
+                                    : ([completion.error.domain isEqual:kGNSSocketsErrorDomain] &&
+                                       completion.error.code == GNSErrorNoConnection);
+    if (!wasRemoved || !validSequence || completion.count != 1 || !completedAsExpected ||
+        sentWhenRemoved != peripheralManager.sentValues.count || delegate.disconnectCount != 1) {
+      XCTFail(@"Iteration %d (%@): sent \"%@\", %d completions, error %@, %d disconnections, "
+              @"%lu sent when removed, %lu sent",
+              iteration, holdPeripheralManagerQueue ? @"held" : @"free", sequence,
+              completion.count, completion.error, delegate.disconnectCount,
+              (unsigned long)sentWhenRemoved, (unsigned long)peripheralManager.sentValues.count);
+      break;
+    }
+  }
+  NSLog(@"Send of %d chunks, then disconnect: a data packet after the disconnect packet in %d of "
+        @"%d iterations",
+        chunkCount, dataAfterDisconnectPacketIterations, kIterations);
+}
+
+// A last message of one chunk goes out before the disconnect packet: "D1 E2".
+- (void)testSingleChunkSendThenDisconnectFromOutsideQueueSendsDataBeforeDisconnectPacket {
+  [self checkSendThenDisconnectFromOutsideQueueWithChunkCount:1 waitForCompletion:NO];
+}
+
+// A last message of three chunks: the disconnect packet follows the chunks queued before it, and
+// the send fails unless all three were. "D1 E2" when the peripheral manager queue is held.
+- (void)testMultiChunkSendThenDisconnectFromOutsideQueueSendsDisconnectPacketAfterQueuedChunks {
+  [self checkSendThenDisconnectFromOutsideQueueWithChunkCount:3 waitForCompletion:NO];
+}
+
+// Disconnecting once the send completed, as a connection that waits for its write does, sends the
+// whole payload before the disconnect packet: "D1 D2 D3 E4".
+- (void)testMultiChunkSendCompletedThenDisconnectFromOutsideQueueSendsPayloadBeforeDisconnectPacket {
+  [self checkSendThenDisconnectFromOutsideQueueWithChunkCount:3 waitForCompletion:YES];
 }
 
 #pragma mark - Description
