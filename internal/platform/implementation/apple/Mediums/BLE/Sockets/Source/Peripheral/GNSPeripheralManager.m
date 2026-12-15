@@ -373,12 +373,14 @@ static NSTimeInterval gKBTCrashLoopMaxTimeBetweenResetting = 15.f;
   NSUUID *socketIdentifier = socket.socketIdentifier;
   NSMutableArray<GNSUpdateValueHandler> *handlerQueue =
       _handlerQueuePerSocketIdentifier[socketIdentifier];
+  // Take the queue out before calling its handlers: a handler can complete a send whose completion
+  // disconnects the socket again, and that nested call must find nothing left to call.
+  [_handlerQueuePerSocketIdentifier removeObjectForKey:socketIdentifier];
   // The pending handlers have to be called so the associated send data completion blocks are
   // called with a disconnect error.
   for (GNSUpdateValueHandler handler in handlerQueue) {
     handler();
   }
-  [_handlerQueuePerSocketIdentifier removeObjectForKey:socketIdentifier];
 }
 
 #pragma mark - Bluetooth Daemon Crash Loop

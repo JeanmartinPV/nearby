@@ -522,7 +522,9 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
   [self sendPacket:errorPacket
           toSocket:socket
         completion:^{
-          if (weakSelf) {
+          // The socket is already removed if the central unsubscribed before this runs, for example
+          // while the packet was pending. Removing it again would tell its delegate a second time.
+          if (weakSelf && socket.isConnected) {
             GNCLoggerInfo(@"Error packet sent (to force the central to disconnect).");
             [weakSelf removeSocket:socket withError:nil];
           }

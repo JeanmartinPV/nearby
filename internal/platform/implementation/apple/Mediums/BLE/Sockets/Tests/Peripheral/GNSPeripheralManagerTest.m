@@ -756,6 +756,43 @@
   XCTAssertNil(_peripheralManager->_handlerQueuePerSocketIdentifier[socketID]);
 }
 
+// A pending handler completes a send whose completion disconnects the socket again, as the
+// completion of the peripheral's disconnect packet does.
+- (void)testSocketDidDisconnectCalledAgainByAPendingHandlerCallsEachHandlerOnce {
+  id socketMock = OCMClassMock([GNSSocket class]);
+  NSUUID *socketID = [NSUUID UUID];
+  OCMStub([socketMock socketIdentifier]).andReturn(socketID);
+  OCMStub([socketMock isConnected]).andReturn(NO);
+  TestGNSPeripheralManager *peripheralManager = _peripheralManager;
+
+  __block int handler1CallCount = 0;
+  [peripheralManager updateOutgoingCharOnSocket:socketMock
+                                    withHandler:^BOOL {
+                                      handler1CallCount++;
+                                      if (handler1CallCount == 1) {
+                                        // The transmit queue is full: the handler is queued.
+                                        return NO;
+                                      }
+                                      if (handler1CallCount == 2) {
+                                        [peripheralManager socketDidDisconnect:socketMock];
+                                      }
+                                      return YES;
+                                    }];
+  __block int handler2CallCount = 0;
+  [peripheralManager updateOutgoingCharOnSocket:socketMock
+                                    withHandler:^BOOL {
+                                      handler2CallCount++;
+                                      return YES;
+                                    }];
+  XCTAssertEqual(peripheralManager->_handlerQueuePerSocketIdentifier[socketID].count, 2);
+
+  [peripheralManager socketDidDisconnect:socketMock];
+
+  XCTAssertEqual(handler1CallCount, 2);
+  XCTAssertEqual(handler2CallCount, 1);
+  XCTAssertNil(peripheralManager->_handlerQueuePerSocketIdentifier[socketID]);
+}
+
 #pragma mark - Did receive write requests
 
 - (void)testDidReceiveWriteRequestsSuccess {
