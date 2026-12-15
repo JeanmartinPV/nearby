@@ -53,6 +53,9 @@ static NSString *GetBluetoothServiceStateDescription(GNSBluetoothServiceState st
 
   // key: central identifier, value: GNSPeripheral
   NSMutableDictionary<NSUUID *, GNSSocket *> *_sockets;
+  // Identifiers of the sockets whose disconnect packet is queued. Used on the peripheral manager
+  // queue only.
+  NSMutableSet<NSUUID *> *_disconnectingSocketIdentifiers;
   GNSShouldAcceptSocketHandler _shouldAcceptSocketHandler;
   GNSErrorHandler _bleServiceAddedCompletion;
 
@@ -104,6 +107,7 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
     _addPairingCharacteristic = addPairingCharacteristic;
     _shouldAcceptSocketHandler = [shouldAcceptSocketHandler copy];
     _sockets = [NSMutableDictionary dictionary];
+    _disconnectingSocketIdentifiers = [NSMutableSet set];
     _queue = queue;
   }
   return self;
@@ -436,6 +440,10 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
     GNCLoggerInfo(@"Socket disconnected %@", socket);
   }
   [_sockets removeObjectForKey:socket.peerIdentifier];
+  NSUUID *socketIdentifier = socket.socketIdentifier;
+  [self performOnPeripheralManagerQueue:^{
+    [_disconnectingSocketIdentifiers removeObject:socketIdentifier];
+  }];
   [socket didDisconnectWithError:error];
   [_peripheralManager socketDidDisconnect:socket];
 }
@@ -494,6 +502,13 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
   // counter (see -[GNSSocket sendChunkScheduler]), and the handler is queued right away, before any
   // other packet can take the next counter.
   [_peripheralManager performOnQueue:^{
+    if ([_disconnectingSocketIdentifiers containsObject:socket.socketIdentifier]) {
+      // The disconnect packet is already queued: this chunk would go out after it, once the central
+      // has disconnected. Fail the send instead. The chunks queued before the disconnect packet
+      // still go out.
+      callCompletion(GNSErrorWithCode(GNSErrorNoConnection));
+      return;
+    }
     [_peripheralManager
         updateOutgoingCharOnSocket:socket
                        withHandler:^{
@@ -532,6 +547,9 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
     if (!socket.isConnected) {
       return;
     }
+    // The socket stays connected until the disconnect packet is sent. From now on its new chunks
+    // fail, so that none goes out after the disconnect packet.
+    [_disconnectingSocketIdentifiers addObject:socket.socketIdentifier];
     // The Weave protocol has no disconnect signal. As a temporary solution, we send an error
     // packet, as this will cause the central to disconnect.
     GNSWeaveErrorPacket *errorPacket =
