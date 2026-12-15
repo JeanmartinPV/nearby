@@ -456,30 +456,54 @@ static CBMutableCharacteristic *CreatePairingCharacteristic() {
 
 - (void)sendData:(NSData *)data socket:(GNSSocket *)socket completion:(GNSErrorHandler)completion {
   GNCLoggerInfo(@"Updating value in characteristic");
-  [_peripheralManager
-      updateOutgoingCharOnSocket:socket
-                     withHandler:^{
-                       if (self.cbServiceState == GNSBluetoothServiceStateNotAdded) {
-                         if (completion) {
-                           dispatch_async(_queue, ^{
-                             completion(nil);
-                           });
+  // The update handler below can be called several times: once when it is queued, again each time
+  // the peripheral manager is ready to update subscribers, and once more when the socket
+  // disconnects. The completion must be called only once.
+  __block GNSErrorHandler pendingCompletion = [completion copy];
+  void (^callCompletion)(NSError *) = ^(NSError *error) {
+    GNSErrorHandler handler = pendingCompletion;
+    pendingCompletion = nil;
+    if (handler) {
+      dispatch_async(_queue, ^{
+        handler(error);
+      });
+    }
+  };
+  dispatch_queue_t peripheralManagerQueue = _peripheralManager.queue;
+  if (!peripheralManagerQueue) {
+    callCompletion(GNSErrorWithCode(GNSErrorNoConnection));
+    return;
+  }
+  // Queue the handler on the peripheral manager queue, where the pending handlers of a socket are
+  // called and where they are flushed when the socket disconnects. The caller can be on another
+  // queue: queueing the handler from there could add it after that flush, and nothing would call
+  // it again.
+  dispatch_async(peripheralManagerQueue, ^{
+    [_peripheralManager
+        updateOutgoingCharOnSocket:socket
+                       withHandler:^{
+                         if (!socket.isConnected) {
+                           // The central is gone and the peripheral manager will not become ready
+                           // for it again: fail the send instead of rescheduling it.
+                           callCompletion(GNSErrorWithCode(GNSErrorNoConnection));
+                           return YES;
                          }
-                         return YES;
-                       }
+                         if (self.cbServiceState == GNSBluetoothServiceStateNotAdded) {
+                           callCompletion(nil);
+                           return YES;
+                         }
 
-                       BOOL wasSent = [_peripheralManager updateOutgoingCharacteristic:data
-                                                                              onSocket:socket];
-                       if (wasSent) {
-                         GNCLoggerInfo(@"Successfully updated value in characteristic");
-                         dispatch_async(_queue, ^{
-                           completion(nil);
-                         });
-                       } else {
-                         GNCLoggerInfo(@"Failed to update characteristic value; reschedule");
-                       }
-                       return wasSent;
-                     }];
+                         BOOL wasSent = [_peripheralManager updateOutgoingCharacteristic:data
+                                                                                onSocket:socket];
+                         if (wasSent) {
+                           GNCLoggerInfo(@"Successfully updated value in characteristic");
+                           callCompletion(nil);
+                         } else {
+                           GNCLoggerInfo(@"Failed to update characteristic value; reschedule");
+                         }
+                         return wasSent;
+                       }];
+  });
 }
 
 - (NSUUID *)socketServiceIdentifier:(GNSSocket *)socket {

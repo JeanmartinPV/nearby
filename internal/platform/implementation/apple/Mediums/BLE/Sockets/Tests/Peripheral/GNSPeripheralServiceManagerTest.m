@@ -107,10 +107,79 @@ static const NSInteger kPacketSize = 20;
 - (instancetype)initWithPeripheralManager:(CBPeripheralManager *)peripheralManager;
 @end
 
+// Peripheral manager whose `-updateOutgoingCharacteristic:onSocket:` answers like CoreBluetooth's
+// `-updateValue:forCharacteristic:onSubscribedCentrals:`, without a radio: it returns
+// `updateValueResult`, which is NO while the transmit queue is full, after waiting
+// `updateValueDelay`. It keeps the last update handler it was given, so a test can call it again.
+@interface GNSTestUpdateValuePeripheralManager : GNSPeripheralManager
+@property(atomic) BOOL updateValueResult;
+@property(atomic) NSTimeInterval updateValueDelay;
+@property(atomic) NSInteger updateValueCount;
+@property(atomic, copy) GNSUpdateValueHandler lastUpdateValueHandler;
+@end
+
+@implementation GNSTestUpdateValuePeripheralManager
+
+- (BOOL)updateOutgoingCharacteristic:(NSData *)data onSocket:(GNSSocket *)socket {
+  @synchronized(self) {
+    self.updateValueCount++;
+  }
+  NSTimeInterval delay = self.updateValueDelay;
+  if (delay > 0) {
+    [NSThread sleepForTimeInterval:delay];
+  }
+  return self.updateValueResult;
+}
+
+- (void)updateOutgoingCharOnSocket:(GNSSocket *)socket withHandler:(GNSUpdateValueHandler)handler {
+  self.lastUpdateValueHandler = handler;
+  [super updateOutgoingCharOnSocket:socket withHandler:handler];
+}
+
+@end
+
+// Records the calls to a send data completion. Read it after draining the queue the completion is
+// called on.
+@interface GNSSendCompletionRecorder : NSObject
+@property(nonatomic) int count;
+@property(nonatomic) NSError *error;
+// Signaled on the first call.
+@property(nonatomic, readonly) dispatch_semaphore_t called;
+@property(nonatomic, readonly) GNSErrorHandler completion;
+@end
+
+@implementation GNSSendCompletionRecorder
+
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _called = dispatch_semaphore_create(0);
+  }
+  return self;
+}
+
+- (GNSErrorHandler)completion {
+  return ^(NSError *error) {
+    self.count++;
+    self.error = error;
+    if (self.count == 1) {
+      dispatch_semaphore_signal(self.called);
+    }
+  };
+}
+
+@end
+
 @interface GNSPeripheralServiceManagerTest : XCTestCase
 @end
 
-@implementation GNSPeripheralServiceManagerTest
+@implementation GNSPeripheralServiceManagerTest {
+  // Send data tests: both managers run on `_queue`.
+  dispatch_queue_t _queue;
+  GNSTestUpdateValuePeripheralManager *_peripheralManager;
+  GNSPeripheralServiceManager *_peripheralServiceManager;
+  NSMutableArray<GNSSocket *> *_sockets;
+}
 
 - (void)testInit {
   CBUUID *serviceUUID = [CBUUID UUIDWithString:@"3C672799-2B3F-4D93-9E57-29D5C5B01092"];
@@ -851,6 +920,316 @@ static const NSInteger kPacketSize = 20;
   [peripheralServiceManager central:(CBCentral *)central
        didSubscribeToCharacteristic:peripheralServiceManager.weaveOutgoingCharacteristic];
   OCMVerifyAll(mockCBPeripheralManager);
+}
+
+#pragma mark - Send data
+
+// The send data tests run both managers on their own serial queue, `_queue`, and never wait on the
+// main queue: tests above leave connection confirm packets queued on the main queue, and those
+// assert on the packet counter if they run later.
+
+// Creates the managers on `_queue`, the service manager with its BLE service added. The peripheral
+// manager sends every value until a test says otherwise.
+- (void)setUpSendDataManagers {
+  _queue = dispatch_queue_create("GNSPeripheralServiceManagerTest", DISPATCH_QUEUE_SERIAL);
+  _peripheralManager = [[GNSTestUpdateValuePeripheralManager alloc] initWithAdvertisedName:nil
+                                                                         restoreIdentifier:nil
+                                                                                     queue:_queue];
+  _peripheralManager.updateValueResult = YES;
+  NSMutableArray<GNSSocket *> *sockets = [NSMutableArray array];
+  _sockets = sockets;
+  _peripheralServiceManager = [[GNSPeripheralServiceManager alloc]
+         initWithBleServiceUUID:[CBUUID UUIDWithString:@"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"]
+       addPairingCharacteristic:NO
+      shouldAcceptSocketHandler:^BOOL(GNSSocket *socket) {
+        [sockets addObject:socket];
+        return YES;
+      }
+                          queue:_queue];
+  GNSPeripheralManager *peripheralManager = _peripheralManager;
+  GNSPeripheralServiceManager *peripheralServiceManager = _peripheralServiceManager;
+  dispatch_sync(_queue, ^{
+    [peripheralServiceManager addedToPeripheralManager:peripheralManager
+                             bleServiceAddedCompletion:nil];
+    [peripheralServiceManager willAddCBService];
+    [peripheralServiceManager didAddCBServiceWithError:nil];
+  });
+}
+
+// Runs the blocks already queued on `_queue`, then the blocks those queued in turn (a send queues
+// its update handler, and the handler queues the completion).
+- (void)drainQueue {
+  for (int round = 0; round < 2; round++) {
+    dispatch_sync(_queue, ^{
+    });
+  }
+}
+
+// Connects a socket from `central` with a Weave connection request, once the connection confirm
+// packet is sent.
+- (GNSSocket *)connectSocketFromCentral:(GNCFakeCBCentral *)central {
+  GNSPeripheralServiceManager *peripheralServiceManager = _peripheralServiceManager;
+  dispatch_sync(_queue, ^{
+    GNSFakeCBATTRequest *request = [[GNSFakeCBATTRequest alloc] init];
+    request.central = (CBCentral *)central;
+    request.characteristic = peripheralServiceManager.weaveIncomingCharacteristic;
+    GNSWeaveConnectionRequestPacket *packet =
+        [[GNSWeaveConnectionRequestPacket alloc] initWithMinVersion:1
+                                                         maxVersion:1
+                                                      maxPacketSize:0
+                                                               data:nil];
+    request.value = [packet serialize];
+    [peripheralServiceManager processWriteRequest:(CBATTRequest *)request];
+  });
+  [self drainQueue];
+  GNSSocket *socket = _sockets.lastObject;
+  XCTAssertNotNil(socket);
+  XCTAssertTrue(socket.isConnected);
+  return socket;
+}
+
+- (GNCFakeCBCentral *)fakeCentral {
+  return [[GNCFakeCBCentral alloc] initWithIdentifier:[NSUUID UUID]
+                             maximumUpdateValueLength:kPacketSize];
+}
+
+// Sends one byte from the calling queue, like the connection above the socket does.
+- (GNSSendCompletionRecorder *)sendDataOnSocket:(GNSSocket *)socket {
+  GNSSendCompletionRecorder *recorder = [[GNSSendCompletionRecorder alloc] init];
+  [_peripheralServiceManager sendData:[NSData dataWithBytes:"a" length:1]
+                               socket:socket
+                           completion:recorder.completion];
+  return recorder;
+}
+
+- (void)unsubscribeCentral:(GNCFakeCBCentral *)central {
+  GNSPeripheralServiceManager *peripheralServiceManager = _peripheralServiceManager;
+  dispatch_sync(_queue, ^{
+    [peripheralServiceManager central:(CBCentral *)central
+        didUnsubscribeFromCharacteristic:peripheralServiceManager.weaveOutgoingCharacteristic];
+  });
+}
+
+- (void)notifyReadyToUpdateSubscribers {
+  GNSPeripheralManager *peripheralManager = _peripheralManager;
+  CBPeripheralManager *cbPeripheralManager =
+      (CBPeripheralManager *)[[GNSFakePeripheralManager alloc] init];
+  dispatch_sync(_queue, ^{
+    [peripheralManager peripheralManagerIsReadyToUpdateSubscribers:cbPeripheralManager];
+  });
+}
+
+- (void)removeBleService {
+  GNSPeripheralServiceManager *peripheralServiceManager = _peripheralServiceManager;
+  dispatch_sync(_queue, ^{
+    [peripheralServiceManager didRemoveCBService];
+  });
+}
+
+- (void)testSendDataPendingWhenSocketDisconnectsCompletesWithNoConnectionError {
+  [self setUpSendDataManagers];
+  GNCFakeCBCentral *central = [self fakeCentral];
+  GNSSocket *socket = [self connectSocketFromCentral:central];
+
+  // The transmit queue is full: the value waits for the peripheral manager to be ready.
+  _peripheralManager.updateValueResult = NO;
+  _peripheralManager.updateValueCount = 0;
+  GNSSendCompletionRecorder *completion = [self sendDataOnSocket:socket];
+  [self drainQueue];
+  XCTAssertEqual(_peripheralManager.updateValueCount, 1);
+  XCTAssertEqual(completion.count, 0);
+
+  // The central leaves while the value is pending.
+  [self unsubscribeCentral:central];
+  [self drainQueue];
+
+  XCTAssertFalse(socket.isConnected);
+  XCTAssertEqual(completion.count, 1);
+  XCTAssertEqualObjects(completion.error.domain, kGNSSocketsErrorDomain);
+  XCTAssertEqual(completion.error.code, GNSErrorNoConnection);
+  // The value is not sent again once the central is gone.
+  XCTAssertEqual(_peripheralManager.updateValueCount, 1);
+}
+
+- (void)testSendDataRescheduledThenSocketDisconnectsCompletesOnlyOnce {
+  [self setUpSendDataManagers];
+  GNCFakeCBCentral *central = [self fakeCentral];
+  GNSSocket *socket = [self connectSocketFromCentral:central];
+
+  _peripheralManager.updateValueResult = NO;
+  _peripheralManager.updateValueCount = 0;
+  GNSSendCompletionRecorder *completion = [self sendDataOnSocket:socket];
+  [self drainQueue];
+
+  // The peripheral manager is ready again but the transmit queue is still full: the value is
+  // rescheduled once more.
+  [self notifyReadyToUpdateSubscribers];
+  [self drainQueue];
+  XCTAssertEqual(_peripheralManager.updateValueCount, 2);
+  XCTAssertEqual(completion.count, 0);
+  GNSUpdateValueHandler handler = _peripheralManager.lastUpdateValueHandler;
+  XCTAssertNotNil(handler);
+
+  [self unsubscribeCentral:central];
+  [self drainQueue];
+  XCTAssertEqual(completion.count, 1);
+  XCTAssertEqualObjects(completion.error.domain, kGNSSocketsErrorDomain);
+  XCTAssertEqual(completion.error.code, GNSErrorNoConnection);
+
+  // Neither a late ready notification nor the handler being called again completes it twice.
+  [self notifyReadyToUpdateSubscribers];
+  __block BOOL handlerResult = NO;
+  dispatch_sync(_queue, ^{
+    handlerResult = handler();
+  });
+  [self drainQueue];
+  XCTAssertTrue(handlerResult);
+  XCTAssertEqual(completion.count, 1);
+  XCTAssertEqual(_peripheralManager.updateValueCount, 2);
+}
+
+- (void)testSendDataSentCompletesOnceWithoutError {
+  [self setUpSendDataManagers];
+  GNCFakeCBCentral *central = [self fakeCentral];
+  GNSSocket *socket = [self connectSocketFromCentral:central];
+
+  _peripheralManager.updateValueCount = 0;
+  GNSSendCompletionRecorder *completion = [self sendDataOnSocket:socket];
+  [self drainQueue];
+  XCTAssertEqual(_peripheralManager.updateValueCount, 1);
+  XCTAssertEqual(completion.count, 1);
+  XCTAssertNil(completion.error);
+
+  // Neither a later ready notification nor the disconnection completes it again.
+  [self notifyReadyToUpdateSubscribers];
+  [self unsubscribeCentral:central];
+  [self drainQueue];
+  XCTAssertEqual(completion.count, 1);
+  XCTAssertEqual(_peripheralManager.updateValueCount, 1);
+}
+
+- (void)testSendDataRescheduledThenSentCompletesOnceWithoutError {
+  [self setUpSendDataManagers];
+  GNCFakeCBCentral *central = [self fakeCentral];
+  GNSSocket *socket = [self connectSocketFromCentral:central];
+
+  _peripheralManager.updateValueResult = NO;
+  _peripheralManager.updateValueCount = 0;
+  GNSSendCompletionRecorder *completion = [self sendDataOnSocket:socket];
+  [self drainQueue];
+  XCTAssertEqual(completion.count, 0);
+
+  // The transmit queue has room again.
+  _peripheralManager.updateValueResult = YES;
+  [self notifyReadyToUpdateSubscribers];
+  [self drainQueue];
+  XCTAssertEqual(_peripheralManager.updateValueCount, 2);
+  XCTAssertEqual(completion.count, 1);
+  XCTAssertNil(completion.error);
+
+  [self unsubscribeCentral:central];
+  [self drainQueue];
+  XCTAssertEqual(completion.count, 1);
+  XCTAssertEqual(_peripheralManager.updateValueCount, 2);
+}
+
+- (void)testSendDataWhenServiceNotAddedCompletesWithoutError {
+  [self setUpSendDataManagers];
+  GNCFakeCBCentral *central = [self fakeCentral];
+  GNSSocket *socket = [self connectSocketFromCentral:central];
+
+  // The BLE service is removed while the socket is still connected.
+  [self removeBleService];
+  _peripheralManager.updateValueCount = 0;
+  GNSSendCompletionRecorder *completion = [self sendDataOnSocket:socket];
+  [self drainQueue];
+
+  XCTAssertTrue(socket.isConnected);
+  XCTAssertEqual(completion.count, 1);
+  XCTAssertNil(completion.error);
+  XCTAssertEqual(_peripheralManager.updateValueCount, 0);
+}
+
+- (void)testSendDataOnDisconnectedSocketFailsEvenWhenServiceNotAdded {
+  [self setUpSendDataManagers];
+  GNCFakeCBCentral *central = [self fakeCentral];
+  GNSSocket *socket = [self connectSocketFromCentral:central];
+
+  [self unsubscribeCentral:central];
+  [self removeBleService];
+  _peripheralManager.updateValueCount = 0;
+  GNSSendCompletionRecorder *completion = [self sendDataOnSocket:socket];
+  [self drainQueue];
+
+  XCTAssertEqual(completion.count, 1);
+  XCTAssertEqualObjects(completion.error.domain, kGNSSocketsErrorDomain);
+  XCTAssertEqual(completion.error.code, GNSErrorNoConnection);
+  XCTAssertEqual(_peripheralManager.updateValueCount, 0);
+}
+
+- (void)testSendDataAfterSocketDisconnectedFailsWithoutBeingQueued {
+  [self setUpSendDataManagers];
+  GNCFakeCBCentral *central = [self fakeCentral];
+  GNSSocket *socket = [self connectSocketFromCentral:central];
+
+  [self unsubscribeCentral:central];
+  _peripheralManager.updateValueResult = NO;
+  _peripheralManager.updateValueCount = 0;
+  GNSSendCompletionRecorder *completion = [self sendDataOnSocket:socket];
+  [self drainQueue];
+  XCTAssertEqual(completion.count, 1);
+  XCTAssertEqualObjects(completion.error.domain, kGNSSocketsErrorDomain);
+  XCTAssertEqual(completion.error.code, GNSErrorNoConnection);
+
+  // Nothing was left queued for the socket.
+  [self notifyReadyToUpdateSubscribers];
+  [self drainQueue];
+  XCTAssertEqual(completion.count, 1);
+  XCTAssertEqual(_peripheralManager.updateValueCount, 0);
+}
+
+// The first chunk of a payload is sent from the queue of the connection above the socket, not from
+// the peripheral manager queue, so a send can race the central leaving. Each iteration sends from
+// another queue while the peripheral manager queue disconnects the socket, at a different point of
+// the send: before the send reaches the peripheral manager, while it is being attempted, or after
+// it was queued.
+- (void)testSendDataFromAnotherQueueRacingDisconnectCompletesOnce {
+  static const int kIterations = 200;
+  [self setUpSendDataManagers];
+  GNSPeripheralServiceManager *peripheralServiceManager = _peripheralServiceManager;
+  dispatch_queue_t senderQueue =
+      dispatch_queue_create("GNSPeripheralServiceManagerTest.sender", DISPATCH_QUEUE_SERIAL);
+
+  for (int iteration = 0; iteration < kIterations; iteration++) {
+    _peripheralManager.updateValueResult = YES;
+    _peripheralManager.updateValueDelay = 0;
+    GNCFakeCBCentral *central = [self fakeCentral];
+    GNSSocket *socket = [self connectSocketFromCentral:central];
+
+    // The transmit queue is full and each attempt takes a while, which widens the window between
+    // checking the socket and queueing the value.
+    _peripheralManager.updateValueResult = NO;
+    _peripheralManager.updateValueDelay = 0.0002;
+    GNSSendCompletionRecorder *completion = [[GNSSendCompletionRecorder alloc] init];
+    dispatch_async(senderQueue, ^{
+      [peripheralServiceManager sendData:[NSData dataWithBytes:"a" length:1]
+                                  socket:socket
+                              completion:completion.completion];
+    });
+    // The central leaves 0 to 0.4 ms later.
+    [NSThread sleepForTimeInterval:(iteration % 5) * 0.0001];
+    [self unsubscribeCentral:central];
+
+    BOOL completed =
+        dispatch_semaphore_wait(completion.called,
+                                dispatch_time(DISPATCH_TIME_NOW, (int64_t)NSEC_PER_SEC)) == 0;
+    [self drainQueue];
+    if (!completed || completion.count != 1 || completion.error.code != GNSErrorNoConnection) {
+      XCTFail(@"Iteration %d: %d completions, error %@", iteration, completion.count,
+              completion.error);
+      break;
+    }
+  }
 }
 
 #pragma mark - Description

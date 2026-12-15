@@ -29,6 +29,12 @@ typedef BOOL (^GNSUpdateValueHandler)();
 @property(nonatomic, readonly) NSString *restoreIdentifier;
 @property(nonatomic, readonly) CBPeripheralManager *cbPeripheralManager;
 
+/**
+ * Queue of the CBPeripheralManager delegate. The pending update value handlers are called on this
+ * queue.
+ */
+@property(nonatomic, readonly) dispatch_queue_t queue;
+
 /** Test initializer. */
 - (instancetype)initWithPeripheralManager:(CBPeripheralManager *)peripheralManager;
 
