@@ -21,14 +21,29 @@ NS_ASSUME_NONNULL_BEGIN
 
 @implementation GNCFakeNWConnection {
   nw_connection_t _fakeNWConnection;
+  NSMutableArray<dispatch_block_t> *_heldRequests;
+}
+
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _heldRequests = [NSMutableArray array];
+  }
+  return self;
 }
 
 - (instancetype)initWithNWConnection:(nw_connection_t)connection {
-  self = [super init];
+  self = [self init];
   if (self) {
     _fakeNWConnection = connection;
   }
   return self;
+}
+
+- (NSUInteger)heldRequestCount {
+  @synchronized(_heldRequests) {
+    return _heldRequests.count;
+  }
 }
 
 - (nw_connection_t)createConnectionWithEndpoint:(nw_endpoint_t)endpoint
@@ -60,6 +75,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)cancel {
   self.cancelCalled = YES;
+  NSArray<dispatch_block_t> *heldRequests;
+  @synchronized(_heldRequests) {
+    heldRequests = [_heldRequests copy];
+    [_heldRequests removeAllObjects];
+  }
+  for (dispatch_block_t complete in heldRequests) {
+    complete();
+  }
   if (self.stateChangedHandler) {
     self.stateChangedHandler(nw_connection_state_cancelled, nil);
   }
@@ -70,6 +93,14 @@ NS_ASSUME_NONNULL_BEGIN
                   completionHandler:(void (^)(dispatch_data_t _Nullable content,
                                               nw_content_context_t _Nullable context,
                                               bool isComplete, nw_error_t _Nullable error))handler {
+  if (self.holdRequestsUntilCancel) {
+    @synchronized(_heldRequests) {
+      [_heldRequests addObject:^{
+        handler(nil, nil, YES, nil);
+      }];
+    }
+    return;
+  }
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
     if (self.simulateReceiveFailure) {
       // We cannot create a realistic nw_error_t, so use nil content to signal failure.
@@ -84,6 +115,14 @@ NS_ASSUME_NONNULL_BEGIN
               context:(nw_content_context_t)context
            isComplete:(BOOL)isComplete
     completionHandler:(void (^)(nw_error_t _Nullable error))handler {
+  if (self.holdRequestsUntilCancel) {
+    @synchronized(_heldRequests) {
+      [_heldRequests addObject:^{
+        handler(nil);
+      }];
+    }
+    return;
+  }
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
     if (self.simulateSendFailure) {
       // Simulate an error by timing out, as creating a realistic nw_error_t is not possible.

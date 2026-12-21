@@ -39,6 +39,16 @@ NS_ASSUME_NONNULL_BEGIN
 /** Property to simulate receive failure. */
 @property(nonatomic) BOOL simulateReceiveFailure;
 
+/**
+ * Holds every send and receive until @c cancel, like Network.framework does with the requests it
+ * accepts while a connection is failing. They complete without an error because an nw_error_t
+ * cannot be created here; the real framework completes them with ECANCELED.
+ */
+@property(nonatomic) BOOL holdRequestsUntilCancel;
+
+/** The number of sends and receives held by @c holdRequestsUntilCancel. */
+@property(nonatomic, readonly) NSUInteger heldRequestCount;
+
 /** The state changed handler for the fake connection. */
 @property(nonatomic, nullable) nw_connection_state_changed_handler_t stateChangedHandler;
 

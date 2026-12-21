@@ -39,6 +39,22 @@ static const NSTimeInterval kConnectionWriteTimeout = 5.0;  // 5 seconds timeout
   self = [super init];
   if (self) {
     _connection = connection;
+
+    // Network.framework can accept a send while the connection is moving to the failed state and
+    // then not complete it until the connection is cancelled. This happens on iOS when the app
+    // returns to the foreground and its suspended socket is gone. The writer would wait for
+    // kConnectionWriteTimeout while holding the channel's writer lock, and closing the endpoint
+    // waits for that lock. A failed connection never recovers, so cancel it right away: that
+    // completes every outstanding send and receive with an error.
+    __weak id<GNCNWConnection> weakConnection = connection;
+    [connection setStateChangedHandler:^(nw_connection_state_t state,
+                                         nw_error_t _Nullable stateError) {
+      if (state == nw_connection_state_failed) {
+        GNCLoggerInfo(@"[GNCNWFrameworkSocket] Connection failed, cancelling it. Error: %@",
+                      stateError);
+        [weakConnection cancel];
+      }
+    }];
   }
   return self;
 }

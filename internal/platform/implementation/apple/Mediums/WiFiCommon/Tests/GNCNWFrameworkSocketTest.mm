@@ -44,6 +44,28 @@ NS_ASSUME_NONNULL_BEGIN
   [super tearDown];
 }
 
+/** Runs a blocking request that the framework holds, fails the connection and expects a return. */
+- (void)assertReturnsWhenConnectionFails:(void (^)(GNCNWFrameworkSocket *socket))request {
+  _fakeConnection.holdRequestsUntilCancel = YES;
+  GNCNWFrameworkSocket *socket = _socket;
+  XCTestExpectation *returned = [self expectationWithDescription:@"The request returned."];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    request(socket);
+    [returned fulfill];
+  });
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2];
+  while (_fakeConnection.heldRequestCount == 0 && deadline.timeIntervalSinceNow > 0) {
+    [NSThread sleepForTimeInterval:0.005];
+  }
+  XCTAssertEqual(_fakeConnection.heldRequestCount, 1u);
+
+  _fakeConnection.stateChangedHandler(nw_connection_state_failed, nil);
+
+  // Well below the 5 seconds of kConnectionWriteTimeout.
+  [self waitForExpectations:@[ returned ] timeout:1];
+  XCTAssertTrue(_fakeConnection.cancelCalled);
+}
+
 - (void)testInit {
   XCTAssertNotNil(_socket);
 }
@@ -152,6 +174,36 @@ NS_ASSUME_NONNULL_BEGIN
   BOOL result = [_socket writeBytes:testData.bytes length:testData.length error:&error];
 
   XCTAssertFalse(result);
+}
+
+// Network.framework does not complete a send that it accepted while the connection was failing
+// until the connection is cancelled. The socket must not wait for its write timeout in that case.
+- (void)testWriteBytes_ReturnsWhenConnectionFails {
+  [self assertReturnsWhenConnectionFails:^(GNCNWFrameworkSocket *socket) {
+    [socket writeBytes:"test" length:4 error:nil];
+  }];
+}
+
+- (void)testWrite_ReturnsWhenConnectionFails {
+  [self assertReturnsWhenConnectionFails:^(GNCNWFrameworkSocket *socket) {
+    [socket write:[NSData dataWithBytes:"test" length:4] error:nil];
+  }];
+}
+
+- (void)testReadStringWithMaxLength_ReturnsWhenConnectionFails {
+  [self assertReturnsWhenConnectionFails:^(GNCNWFrameworkSocket *socket) {
+    [socket readStringWithMaxLength:4 error:nil];
+  }];
+}
+
+- (void)testOtherStatesDoNotCancelTheConnection {
+  for (nw_connection_state_t state :
+       {nw_connection_state_waiting, nw_connection_state_preparing, nw_connection_state_ready,
+        nw_connection_state_cancelled}) {
+    _fakeConnection.stateChangedHandler(state, nil);
+  }
+
+  XCTAssertFalse(_fakeConnection.cancelCalled);
 }
 
 - (void)testClose {
