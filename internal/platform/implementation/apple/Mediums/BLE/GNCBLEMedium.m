@@ -157,8 +157,10 @@ static NSError *GATTConnectionCancelledError() {
       [[CBCentralManager alloc] initWithDelegate:nil
                                            queue:queue
                                          options:@{CBCentralManagerOptionShowPowerAlertKey : @NO}];
-  CBPeripheralManager *peripheralManager = [[CBPeripheralManager alloc] initWithDelegate:nil
-                                                                                   queue:queue];
+  CBPeripheralManager *peripheralManager =
+      [[CBPeripheralManager alloc] initWithDelegate:nil
+                                              queue:queue
+                                            options:@{CBPeripheralManagerOptionShowPowerAlertKey : @NO}];
   return [self initWithCentralManager:centralManager
                     peripheralManager:peripheralManager
                                 queue:queue];

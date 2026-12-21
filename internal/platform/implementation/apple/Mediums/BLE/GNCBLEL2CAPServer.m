@@ -98,9 +98,10 @@ static char *const kGNCBLEL2CAPServerQueueLabel = "com.google.nearby.GNCBLEL2CAP
     }
     if (!_peripheralManager) {
       // Lazy initialization to avoid system dialog on app startup before pairing.
-      _peripheralManager = [[CBPeripheralManager alloc] initWithDelegate:nil
-                                                                   queue:_queue
-                                                                 options:nil];
+      _peripheralManager = [[CBPeripheralManager alloc]
+          initWithDelegate:nil
+                     queue:_queue
+                   options:@{CBPeripheralManagerOptionShowPowerAlertKey : @NO}];
 
       // Set for @c GNCPeripheralManager to be able to forward callbacks.
       _peripheralManager.peripheralDelegate = self;
