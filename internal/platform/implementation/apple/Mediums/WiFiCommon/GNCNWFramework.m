@@ -352,6 +352,9 @@ NSDictionary<NSString *, NSString *> *GNCTXTRecordForBrowseResult(nw_browse_resu
     case nw_browser_state_waiting:
     case nw_browser_state_failed:
     case nw_browser_state_cancelled:
+      // Callers never stop a discovery that failed to start. Release the browser here, or it stays
+      // registered and every later start is rejected as a duplicate.
+      [self stopDiscoveryForServiceType:serviceType];
       return NO;
     case nw_browser_state_ready:
       return YES;

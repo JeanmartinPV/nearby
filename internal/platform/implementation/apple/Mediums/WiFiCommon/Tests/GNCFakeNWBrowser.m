@@ -14,7 +14,9 @@
 
 #import "internal/platform/implementation/apple/Mediums/WiFiCommon/Tests/GNCFakeNWBrowser.h"
 
-@implementation GNCFakeNWBrowser
+@implementation GNCFakeNWBrowser {
+  BOOL _initialized;
+}
 
 @synthesize createWithDescriptorResult = _createWithDescriptorResult;
 @synthesize setQueueQueue = _setQueueQueue;
@@ -25,7 +27,10 @@
 
 - (instancetype)init {
   self = [super init];
-  if (self) {
+  // Tests return this object from a stubbed +alloc, so the code under test calls -init on it again.
+  // Set the default only once, to keep the state that the test chose.
+  if (self && !_initialized) {
+    _initialized = YES;
     _stateForStart = nw_browser_state_ready;
   }
   return self;

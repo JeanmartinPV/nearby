@@ -377,6 +377,86 @@ static NSString *const kHostAddress = @"127.0.0.1";
   XCTAssertFalse([framework isDiscoveringAnyService]);  // Should be removed on timeout.
 }
 
+- (void)testStartDiscoveryForServiceTypeStateWaiting API_AVAILABLE(ios(13.0)) {
+  GNCNWFramework *framework = [[GNCNWFramework alloc] init];
+  GNCFakeNWBrowser *fakeBrowser = [[GNCFakeNWBrowser alloc] init];
+  fakeBrowser.stateForStart = nw_browser_state_waiting;
+  // TODO: b/377543997 - Migrate to dependency injection and remove mocks.
+  OCMStub([_mockBrowserImpl alloc]).andReturn(fakeBrowser);
+
+  NSError *error = nil;
+  BOOL result = [framework startDiscoveryForServiceType:kServiceType
+      serviceFoundHandler:^(NSString *serviceName,
+                            NSDictionary<NSString *, NSString *> *txtRecords) {
+      }
+      serviceLostHandler:^(NSString *serviceName,
+                           NSDictionary<NSString *, NSString *> *txtRecords) {
+      }
+      includePeerToPeer:NO
+      error:&error];
+
+  XCTAssertFalse(result);
+  XCTAssertFalse([framework isDiscoveringAnyService]);  // Should be removed on failure.
+  XCTAssertTrue(fakeBrowser.cancelCalled);
+  XCTAssertEqual(fakeBrowser.cancelledBrowser, fakeBrowser.createWithDescriptorResult);
+
+  // The failed start must not block a new one for the same service type.
+  fakeBrowser.stateForStart = nw_browser_state_ready;
+  result = [framework startDiscoveryForServiceType:kServiceType
+      serviceFoundHandler:^(NSString *serviceName,
+                            NSDictionary<NSString *, NSString *> *txtRecords) {
+      }
+      serviceLostHandler:^(NSString *serviceName,
+                           NSDictionary<NSString *, NSString *> *txtRecords) {
+      }
+      includePeerToPeer:NO
+      error:&error];
+
+  XCTAssertTrue(result);
+  XCTAssertNil(error);
+  XCTAssertTrue([framework isDiscoveringAnyService]);
+}
+
+- (void)testStartDiscoveryForServiceTypeStateFailed API_AVAILABLE(ios(13.0)) {
+  GNCNWFramework *framework = [[GNCNWFramework alloc] init];
+  GNCFakeNWBrowser *fakeBrowser = [[GNCFakeNWBrowser alloc] init];
+  fakeBrowser.stateForStart = nw_browser_state_failed;
+  // TODO: b/377543997 - Migrate to dependency injection and remove mocks.
+  OCMStub([_mockBrowserImpl alloc]).andReturn(fakeBrowser);
+
+  NSError *error = nil;
+  BOOL result = [framework startDiscoveryForServiceType:kServiceType
+      serviceFoundHandler:^(NSString *serviceName,
+                            NSDictionary<NSString *, NSString *> *txtRecords) {
+      }
+      serviceLostHandler:^(NSString *serviceName,
+                           NSDictionary<NSString *, NSString *> *txtRecords) {
+      }
+      includePeerToPeer:NO
+      error:&error];
+
+  XCTAssertFalse(result);
+  XCTAssertFalse([framework isDiscoveringAnyService]);  // Should be removed on failure.
+  XCTAssertTrue(fakeBrowser.cancelCalled);
+  XCTAssertEqual(fakeBrowser.cancelledBrowser, fakeBrowser.createWithDescriptorResult);
+
+  // The failed start must not block a new one for the same service type.
+  fakeBrowser.stateForStart = nw_browser_state_ready;
+  result = [framework startDiscoveryForServiceType:kServiceType
+      serviceFoundHandler:^(NSString *serviceName,
+                            NSDictionary<NSString *, NSString *> *txtRecords) {
+      }
+      serviceLostHandler:^(NSString *serviceName,
+                           NSDictionary<NSString *, NSString *> *txtRecords) {
+      }
+      includePeerToPeer:NO
+      error:&error];
+
+  XCTAssertTrue(result);
+  XCTAssertNil(error);
+  XCTAssertTrue([framework isDiscoveringAnyService]);
+}
+
 - (void)testStartDiscoveryForServiceTypeServiceLost API_AVAILABLE(ios(13.0)) {
   GNCNWFramework *framework = [[GNCNWFramework alloc] init];
   GNCFakeNWBrowser *fakeBrowser = [[GNCFakeNWBrowser alloc] init];
